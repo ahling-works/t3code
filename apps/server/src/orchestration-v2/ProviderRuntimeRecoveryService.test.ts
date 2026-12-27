@@ -65,6 +65,8 @@ it.effect("expires orphaned runtime requests before command readiness", () => {
         }),
         Layer.mock(EffectOutbox.EffectOutboxV2)({
           reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+          cancelUnsettled: () => Effect.succeed([]),
+          signalCancellations: () => Effect.void,
         }),
       ),
     ),
@@ -583,7 +585,7 @@ it.effect.each([
     ],
     subagents: [],
     messages:
-      status === "starting"
+      status === "starting" || status === "queued"
         ? [
             {
               id: MessageId.make("message_queued_restart"),
@@ -656,7 +658,10 @@ it.effect.each([
       );
     } else {
       assert.equal(runEvent?.type === "run.updated" ? runEvent.payload.queuePosition : null, 1);
-      assert.equal(runEvent?.type === "run.updated" ? runEvent.payload.queueHeld : false, true);
+      assert.equal(
+        runEvent?.type === "run.updated" ? runEvent.payload.queueHeld : false,
+        scenario !== "queued",
+      );
       assert.isUndefined(attemptEvent);
       assert.isUndefined(nodeEvent);
     }

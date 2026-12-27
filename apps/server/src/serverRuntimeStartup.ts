@@ -429,12 +429,18 @@ const runOrderedV2StartupPhases = Effect.fn("serverRuntimeStartup.runOrderedV2St
     readonly recover: Effect.Effect<Recovery, RecoveryError, RecoveryContext>;
     readonly recoverDelegatedTasks: Effect.Effect<void, DelegationError, DelegationContext>;
     readonly startEffectWorker: Effect.Effect<void, WorkerError, WorkerContext>;
+    readonly resumeQueuedRuns: Effect.Effect<
+      number,
+      Orchestrator.OrchestratorV2Error,
+      WorkerContext
+    >;
     readonly autoBootstrap: Effect.Effect<Bootstrap, BootstrapError, BootstrapContext>;
   }) {
     yield* input.importLegacyShells;
     const recovery = yield* input.recover;
     yield* input.recoverDelegatedTasks;
     yield* input.startEffectWorker;
+    yield* input.resumeQueuedRuns;
     const bootstrap = yield* input.autoBootstrap;
     return { recovery, bootstrap } as const;
   },
@@ -553,6 +559,10 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
           startRelay: agentAwarenessRelay.start(),
           workerFiberRef: effectWorkerFiber,
         }),
+      ),
+      resumeQueuedRuns: runStartupPhase(
+        "orchestration-v2.queued-runs.resume",
+        orchestrator.resumeQueuedRuns,
       ),
       autoBootstrap: (serverConfig.autoBootstrapProjectFromCwd
         ? runStartupPhase(

@@ -424,6 +424,23 @@ export const make = Effect.gen(function* () {
           runs.push(run);
           continue;
         }
+        if (
+          trigger === "startup" &&
+          run.status === "queued" &&
+          run.queueHeld !== true &&
+          retryableMessageIds.has(run.userMessageId)
+        ) {
+          events.push({
+            id: yield* allocateEventId(),
+            type: "run.updated",
+            threadId: projection.thread.id,
+            runId: run.id,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: now,
+            payload: { ...run, status: "queued", queueHeld: false },
+          });
+          continue;
+        }
         if (run.queueHeld === true && retryableRuns.length === 0) continue;
         events.push({
           id: yield* allocateEventId(),

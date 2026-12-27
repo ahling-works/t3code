@@ -206,9 +206,22 @@ it.effect.each(["startup", "shutdown"] as const)(
       for (const threadId of durableThreads) {
         const projection = yield* projections.getThreadProjection(threadId);
         assert.equal(projection.runs[0]?.status, "queued");
-        assert.isTrue(projection.runs[0]?.queueHeld);
+        const message = projection.messages.find(
+          (candidate) => candidate.id === projection.runs[0]?.userMessageId,
+        );
+        assert.equal(
+          projection.runs[0]?.queueHeld ?? false,
+          trigger === "shutdown" || message?.createdBy !== "user",
+        );
       }
-      assert.deepEqual(yield* projections.getRecoveryThreadIds("runtime"), []);
+      assert.deepEqual(
+        yield* projections.getRecoveryThreadIds("runtime"),
+        trigger === "startup"
+          ? [durableThreads.find((threadId) => threadId.includes(":user"))].filter(
+              (threadId): threadId is ThreadId => threadId !== undefined,
+            )
+          : [],
+      );
     }).pipe(Effect.provide(layerRecoveryTest)),
 );
 
