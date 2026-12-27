@@ -6,6 +6,7 @@ import {
   type OrchestrationV2DomainEvent,
   type ProviderThreadId,
   type OrchestrationV2RestartCancelledBackgroundWork,
+  type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   isOrchestrationV2WorkActive,
@@ -178,6 +179,26 @@ function latestStartedRun(
         : latest,
     undefined,
   );
+}
+
+function queuedRunRecoveryPayload(
+  run: OrchestrationV2ThreadProjection["runs"][number],
+  trigger: "startup" | "shutdown",
+  retryableMessageIds: ReadonlySet<string>,
+  retryableRunCount: number,
+  index: number,
+): OrchestrationV2Run {
+  const releasesOnStartup =
+    trigger === "startup" &&
+    run.status === "queued" &&
+    run.queueHeld !== true &&
+    retryableMessageIds.has(run.userMessageId);
+  return {
+    ...run,
+    status: "queued",
+    queueHeld: !releasesOnStartup,
+    ...(releasesOnStartup || retryableRunCount === 0 ? {} : { queuePosition: index + 1 }),
+  };
 }
 
 export const make = Effect.gen(function* () {
@@ -424,23 +445,13 @@ export const make = Effect.gen(function* () {
           runs.push(run);
           continue;
         }
-        if (
-          trigger === "startup" &&
-          run.status === "queued" &&
-          run.queueHeld !== true &&
-          retryableMessageIds.has(run.userMessageId)
-        ) {
-          events.push({
-            id: yield* allocateEventId(),
-            type: "run.updated",
-            threadId: projection.thread.id,
-            runId: run.id,
-            providerInstanceId: run.providerInstanceId,
-            occurredAt: now,
-            payload: { ...run, status: "queued", queueHeld: false },
-          });
-          continue;
-        }
+        const recoveryPayload = queuedRunRecoveryPayload(
+          run,
+          trigger,
+          retryableMessageIds,
+          retryableRuns.length,
+          index,
+        );
         if (run.queueHeld === true && retryableRuns.length === 0) continue;
         events.push({
           id: yield* allocateEventId(),
@@ -449,12 +460,7 @@ export const make = Effect.gen(function* () {
           runId: run.id,
           providerInstanceId: run.providerInstanceId,
           occurredAt: now,
-          payload: {
-            ...run,
-            status: "queued",
-            queueHeld: true,
-            ...(retryableRuns.length === 0 ? {} : { queuePosition: index + 1 }),
-          },
+          payload: recoveryPayload,
         });
       }
       for (const question of questions) {
