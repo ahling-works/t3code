@@ -343,6 +343,7 @@ const cleanupFixture = (
     let storedWorktreePaths: string[] = [worktree];
     let projectRoots = [repo];
     let editBeforeRemoval = false;
+    let injectedGitDiagnostic: string | null = null;
     let openSessionCwd: string | null = null;
     let sessionLive = true;
     let onLiveCheck: Effect.Effect<void> = Effect.void;
@@ -364,7 +365,14 @@ const cleanupFixture = (
               (input.args.includes("remove") || input.args.includes("--porcelain"))
             )
               yield* fs.writeFileString(`${worktree}/tracked.txt`, "late edit\n");
-            return yield* git.execute(input);
+            const result = yield* git.execute(input);
+            if (
+              injectedGitDiagnostic !== null &&
+              input.args[0] === "rev-parse" &&
+              input.args[1] === "--git-path"
+            )
+              return { ...result, stderr: injectedGitDiagnostic };
+            return result;
           }),
         statusDetailsLocal: (...args) => {
           fullStatusCalls++;
@@ -475,6 +483,9 @@ const cleanupFixture = (
         terminalListener?.({ type: "snapshot", terminals }) ?? Effect.void,
       editBeforeRemoval: () => {
         editBeforeRemoval = true;
+      },
+      setGitDiagnostic: (value: string | null) => {
+        injectedGitDiagnostic = value;
       },
       fs,
       worktree,
@@ -2171,6 +2182,29 @@ describe("storage cleanup reports and local file policies", () => {
         expect(removed.entries[0]).toMatchObject({ outcome: "removed" });
         expect(removed.entries[0]?.bytes).toBeGreaterThan(0);
         expect(walked).toContain(root);
+      }),
+    ),
+  );
+  it.live("treats a malformed gitfile diagnostic as a missing repository", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* cleanupFixture();
+        const gitFile = yield* fixture.fs.readFileString(`${fixture.worktree}/.git`);
+        yield* fixture.fs.writeFileString(
+          `${fixture.worktree}/.git`,
+          "gitdir: /missing-git-directory\n",
+        );
+        fixture.setGitDiagnostic("fatal: gitfile does not point to a valid repository");
+        const malformed = yield* fixture.service.runNow;
+        expect(malformed.entries[0]).toMatchObject({
+          outcome: "kept",
+          reason: "Repository or branch changed",
+        });
+
+        fixture.setGitDiagnostic(null);
+        yield* fixture.fs.writeFileString(`${fixture.worktree}/.git`, gitFile);
+        const restored = yield* fixture.service.runNow;
+        expect(restored.entries[0]).toMatchObject({ outcome: "removed" });
       }),
     ),
   );
