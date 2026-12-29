@@ -45,6 +45,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -5541,6 +5542,67 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         });
       return { send, runFor, end, startedRunIds, releasedAfter, awaitHeld };
     });
+
+  it.effect("traces the unheld run picked by startup queue recovery", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("runtime-layer-queued-startup-trace");
+      const { send, runFor } = yield* queueTestThread(threadId);
+      yield* send("active", "user", true);
+      yield* send("held", "user", false);
+      yield* send("queued", "user", false);
+      yield* TestClock.adjust("5 seconds");
+      const active = yield* runFor("active");
+      const held = yield* runFor("held");
+      const queued = yield* runFor("queued");
+      const now = yield* DateTime.now;
+      yield* projections.apply({
+        id: EventId.make(`${threadId}:held`),
+        type: "run.updated",
+        threadId,
+        runId: held.id,
+        occurredAt: now,
+        payload: { ...held, queueHeld: true },
+      });
+      yield* projections.apply({
+        id: EventId.make(`${threadId}:completed`),
+        type: "run.updated",
+        threadId,
+        runId: active.id,
+        occurredAt: now,
+        payload: { ...active, status: "completed", startedAt: now, completedAt: now },
+      });
+
+      const spans: Array<Tracer.Span> = [];
+      const tracer = Tracer.make({
+        span: (options) => {
+          const span = new Tracer.NativeSpan(options);
+          spans.push(span);
+          return span;
+        },
+      });
+      yield* orchestrator.resumeQueuedRuns.pipe(Effect.withTracer(tracer));
+
+      assert.equal((yield* runFor("held")).status, "queued");
+      assert.equal((yield* runFor("queued")).status, "starting");
+      const span = spans.find(
+        (candidate) =>
+          candidate.name === "Orchestrator.traceStartupQueuedRun" &&
+          candidate.attributes.get("orchestration_v2.run_id") === queued.id,
+      );
+      assert.isDefined(span);
+      assert.equal(
+        span.attributes.get("orchestration_v2.queue_age_ms"),
+        DateTime.toEpochMillis(now) - DateTime.toEpochMillis(queued.requestedAt),
+      );
+      assert.equal(
+        span.attributes.get("orchestration_v2.queue_dispatch_reason"),
+        "startup-recovery",
+      );
+      assert.equal(span.attributes.get("orchestration_v2.queue_redispatch"), true);
+    }),
+  );
 
   it.effect("keeps queued recovery alive when settings cannot be read", () =>
     Effect.gen(function* () {

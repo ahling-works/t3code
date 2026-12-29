@@ -1719,7 +1719,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly failedRunId?: RunId;
         readonly endedRunId?: RunId;
         readonly queuedRunId?: RunId;
-        readonly reason?: "normal" | "startup-recovery";
       },
     ) {
       if (!(yield* projectionStore.canStartQueuedRun(threadId))) return;
@@ -1741,16 +1740,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (storedQueuedRun === undefined) {
         return;
       }
-      const now = yield* DateTime.now;
-      yield* Effect.annotateCurrentSpan({
-        "orchestration_v2.queue_age_ms": Math.max(
-          0,
-          DateTime.toEpochMillis(now) -
-            DateTime.toEpochMillis(DateTime.makeUnsafe(storedQueuedRun.requestedAt)),
-        ),
-        "orchestration_v2.queue_dispatch_reason": options?.reason ?? "normal",
-        "orchestration_v2.queue_redispatch": options?.reason === "startup-recovery",
-      });
       const queuedMessage = projection.messages.find(
         (candidate) => candidate.id === storedQueuedRun.userMessageId,
       );
@@ -1869,6 +1858,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
 
+      const now = yield* DateTime.now;
       const targetAdapter = yield* providerAdapters.get(queuedRun.providerInstanceId).pipe(
         Effect.mapError(
           (cause) =>
@@ -2585,6 +2575,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
+  const traceStartupQueuedRun = Effect.fn("Orchestrator.traceStartupQueuedRun")(function* (
+    threadId: ThreadId,
+  ) {
+    const projection = yield* readCommandProjection(threadId);
+    if (
+      projection.thread.archivedAt !== null ||
+      projection.thread.deletedAt !== null ||
+      projection.runs.some(isActiveRun)
+    ) {
+      return;
+    }
+    const run = nextQueuedRun(projection);
+    if (run === undefined) return;
+
+    const now = yield* DateTime.now;
+    yield* Effect.annotateCurrentSpan({
+      "orchestration_v2.run_id": run.id,
+      "orchestration_v2.queue_age_ms": Math.max(
+        0,
+        DateTime.toEpochMillis(now) - DateTime.toEpochMillis(run.requestedAt),
+      ),
+      "orchestration_v2.queue_dispatch_reason": "startup-recovery",
+      "orchestration_v2.queue_redispatch": true,
+    });
+  });
+
   const resumeQueuedRuns = Effect.gen(function* () {
     const threadIds = yield* projectionStore.getRecoveryThreadIds("queued-runs");
     let resumed = 0;
@@ -2593,7 +2609,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         if (!(yield* projectionStore.canStartQueuedRun(threadId))) return false;
         yield* threadDispatch.withLock(
           threadId,
-          startNextQueuedRun(threadId, { reason: "startup-recovery" }),
+          traceStartupQueuedRun(threadId).pipe(
+            Effect.ignore,
+            Effect.andThen(startNextQueuedRun(threadId)),
+          ),
         );
         return true;
       }).pipe(
