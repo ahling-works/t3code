@@ -1,4 +1,4 @@
-import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
+import { latestExecutedRun, runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
@@ -6,6 +6,7 @@ import {
   type OrchestrationV2DomainEvent,
   type ProviderThreadId,
   type OrchestrationV2RestartCancelledBackgroundWork,
+  type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   isOrchestrationV2WorkActive,
@@ -178,6 +179,43 @@ function latestStartedRun(
         : latest,
     undefined,
   );
+}
+
+function queueMayStartAfterCrash(
+  projection: ProjectionStore.ProjectionRuntimeRecoveryState,
+): boolean {
+  const latestStatus =
+    projection.latestExecutedRunStatus ?? latestExecutedRun(projection.runs)?.status;
+  return (
+    latestStatus !== "failed" &&
+    latestStatus !== "interrupted" &&
+    !projection.runtimeRequests.some(
+      (request) => request.status === "pending" && request.kind === "user_input",
+    )
+  );
+}
+
+function startableQueuedRunIds(
+  projection: ProjectionStore.ProjectionRuntimeRecoveryState,
+  messages: ReadonlyArray<OrchestrationV2ThreadProjection["messages"][number]>,
+): ReadonlySet<string> {
+  if (messages.some(isBufferedProviderNotification)) return new Set();
+  const userMessageIds = new Set(
+    messages
+      .filter(
+        (message) =>
+          message.createdBy === "user" &&
+          message.scheduledTaskId === undefined &&
+          message.notification === undefined &&
+          message.delegatedCompletion === undefined,
+      )
+      .map((message) => message.id),
+  );
+  const queued = queuedRunsInDeliveryOrder({ runs: projection.runs, messages });
+  const firstHeld = queued.findIndex(
+    (run) => run.queueHeld === true || !userMessageIds.has(run.userMessageId),
+  );
+  return new Set(queued.slice(0, firstHeld === -1 ? undefined : firstHeld).map((run) => run.id));
 }
 
 export const make = Effect.gen(function* () {
@@ -808,6 +846,36 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  const hasReplayableCheckpoint = Effect.fnUntraced(function* (run: OrchestrationV2Run) {
+    if (run.status !== "waiting") return false;
+    const effects = yield* outbox.listByCommandId(
+      CommandId.make(`command:effect:checkpoint.capture:${run.id}`),
+    );
+    return effects.some(
+      (effect) =>
+        effect.request.type === "checkpoint.capture" &&
+        effect.request.runId === run.id &&
+        (effect.status === "pending" || effect.status === "running"),
+    );
+  });
+
+  /** Reconciliation holds every queued run it sees, so runs a crash may start are left out. */
+  const withoutStartableQueuedRuns = Effect.fn(
+    "ProviderRuntimeRecoveryService.withoutStartableQueuedRuns",
+  )(function* (projection: ProjectionStore.ProjectionRuntimeRecoveryState) {
+    const queued = projection.runs.filter((run) => run.status === "queued");
+    if (queued.length === 0 || !queueMayStartAfterCrash(projection)) return projection;
+    for (const run of nonterminalRuns(projection)) {
+      if (!(yield* hasReplayableCheckpoint(run))) return projection;
+    }
+    const messages = yield* projections.getMessagesById(
+      projection.thread.id,
+      queued.map((run) => run.userMessageId),
+    );
+    const startable = startableQueuedRunIds(projection, [...messages.values()]);
+    return { ...projection, runs: projection.runs.filter((run) => !startable.has(run.id)) };
+  });
+
   const reconcile = Effect.fn("ProviderRuntimeRecoveryService.reconcile")(function* (
     trigger: "startup" | "shutdown",
   ) {
@@ -839,7 +907,16 @@ export const make = Effect.gen(function* () {
         continueAfterRestart !== null &&
         resolveProjectSettings(continueAfterRestart, projection.thread.projectId).settings
           .continueThreadsAfterServerUpdate;
-      const result = yield* reconcileProjection(projection, trigger, enabled, stoppedThisPass);
+      const reconciled =
+        trigger === "startup"
+          ? yield* withoutStartableQueuedRuns(projection).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderRuntimeRecoveryError({ operation: "reconcile", threadId, cause }),
+              ),
+            )
+          : projection;
+      const result = yield* reconcileProjection(reconciled, trigger, enabled, stoppedThisPass);
       for (const session of projection.providerSessions) {
         if (session.status !== "stopped" && session.status !== "error") {
           stoppedThisPass.set(session.id, session);
