@@ -668,6 +668,89 @@ it.effect.each([
   }).pipe(Effect.provide(layer));
 });
 
+it.effect("renumbers a released queued run after a retryable run", () => {
+  const threadId = ThreadId.make("thread_recovery_queue_positions");
+  const retryableRunId = RunId.make("run_recovery_retryable");
+  const queuedRunId = RunId.make("run_recovery_queued");
+  const retryableMessageId = MessageId.make("message_recovery_retryable");
+  const queuedMessageId = MessageId.make("message_recovery_queued");
+  let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
+    null;
+  const projection = {
+    thread: { id: threadId },
+    runtimeRequests: [],
+    providerSessions: [],
+    providerThreads: [],
+    providerTurns: [],
+    runs: [
+      {
+        id: retryableRunId,
+        status: "starting",
+        startedAt: null,
+        activeAttemptId: RunAttemptId.make("attempt_recovery_retryable"),
+        userMessageId: retryableMessageId,
+        queuePosition: 1,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+      },
+      {
+        id: queuedRunId,
+        status: "queued",
+        startedAt: null,
+        userMessageId: queuedMessageId,
+        queueHeld: false,
+        queuePosition: 1,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+      },
+    ],
+    attempts: [],
+    nodes: [],
+    subagents: [],
+    messages: [
+      { id: retryableMessageId, createdBy: "user" },
+      { id: queuedMessageId, createdBy: "user" },
+    ],
+    turnItems: [],
+  } as unknown as OrchestrationV2ThreadProjection;
+  const layer = ProviderRuntimeRecovery.layer.pipe(
+    Layer.provide(ServerSettings.layerTest()),
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getRecoveryThreadIds: () => Effect.succeed([threadId]),
+          getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+          getMessagesById: () =>
+            Effect.succeed(new Map(projection.messages.map((message) => [message.id, message]))),
+          getThreadRecords: () => Effect.succeed(projection),
+        }),
+        Layer.mock(EventSink.EventSinkV2)({
+          commitCommand: (input) => {
+            committedInput = input;
+            return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+          },
+        }),
+        IdAllocator.layer,
+        Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+          runRecoveryOnce: Effect.succeed(false),
+        }),
+        Layer.mock(EffectOutbox.EffectOutboxV2)({
+          reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+        }),
+      ),
+    ),
+  );
+
+  return Effect.gen(function* () {
+    yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+    const updates = (committedInput?.events ?? [])
+      .filter((event) => event.type === "run.updated")
+      .map(({ runId, payload }) => [runId, payload.queuePosition, payload.queueHeld]);
+    assert.deepEqual(updates, [
+      [retryableRunId, 1, true],
+      [queuedRunId, 2, false],
+    ]);
+  }).pipe(Effect.provide(layer));
+});
+
 it.effect(
   "cancels the complete in-flight subtree and stops its persisted session without reopening it",
   () => {

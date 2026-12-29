@@ -197,7 +197,7 @@ function queuedRunRecoveryPayload(
     ...run,
     status: "queued",
     queueHeld: !releasesOnStartup,
-    ...(releasesOnStartup || retryableRunCount === 0 ? {} : { queuePosition: index + 1 }),
+    ...(retryableRunCount === 0 ? {} : { queuePosition: index + 1 }),
   };
 }
 
