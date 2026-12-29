@@ -1632,13 +1632,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
-  const failQueuedRunStart = Effect.fn("Orchestrator.failQueuedRunStart")(function* (
+  const failQueuedRunStart = Effect.fn("Orchestrator.failQueuedRunStart")(function* <E>(
     threadId: ThreadId,
-    cause: unknown,
+    cause: E,
     queuedRunId?: RunId,
   ) {
     if (yield* StartupQueueRecovery) {
-      return yield* holdStartupQueueAfterFailure(threadId);
+      return yield* Effect.fail(cause);
     }
     const projection = yield* projectionStore.getThreadRecords(
       threadId,
@@ -2660,8 +2660,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
     (effect, threadId) =>
       effect.pipe(
-        Effect.tapCause((cause) =>
-          Cause.hasInterruptsOnly(cause) ? Effect.void : holdStartupQueueAfterFailure(threadId),
+        Effect.tapCauseIf(
+          (cause) => !Cause.hasInterruptsOnly(cause),
+          () =>
+            holdStartupQueueAfterFailure(threadId).pipe(
+              Effect.catchCauseIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                (cause) =>
+                  Effect.logWarning(
+                    "Failed to hold queued V2 runs after a startup dispatch failure",
+                    {
+                      threadId,
+                      reasons: cause.reasons.map((reason) => reason._tag),
+                    },
+                  ),
+              ),
+            ),
         ),
       ),
   );
