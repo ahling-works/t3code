@@ -307,7 +307,7 @@ const layerTest = Layer.mergeAll(
   Layer.provide(layerCheckpointStoreTest),
   Layer.provide(layerServerConfig),
   Layer.provideMerge(ServerSettings.layerTest()),
-  Layer.provide(layerTestProviderInstanceRegistry),
+  Layer.provideMerge(layerTestProviderInstanceRegistry),
   Layer.provide(layerGitWorkflowTest),
   Layer.provide(layerProjectServiceTest),
   Layer.provide(layerPlatformTest),
@@ -5589,7 +5589,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         span.attributes.get("orchestration_v2.queue_dispatch_reason"),
         "startup-recovery",
       );
-      assert.equal(span.attributes.get("orchestration_v2.queue_redispatch"), true);
+      assert.equal(span.attributes.get("orchestration_v2.queue_dispatch_attempt"), true);
     }),
   );
 
@@ -5622,8 +5622,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         payload: { ...active, status: "completed", startedAt: now, completedAt: now },
       });
       yield* orchestrator.resumeQueuedRuns;
-      assert.equal((yield* runFor("held")).status, "queued");
-      assert.equal((yield* runFor("queued")).status, "queued");
+      assert.deepInclude(yield* runFor("held"), { status: "queued", queueHeld: true });
+      assert.deepInclude(yield* runFor("queued"), { status: "queued", queueHeld: true });
     }),
   );
 
@@ -5653,16 +5653,144 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           return new Tracer.NativeSpan(options);
         },
       });
-      yield* Effect.all(
-        [
-          orchestrator.resumeQueuedRuns.pipe(Effect.withTracer(tracer)),
-          orchestrator.resumeQueuedRuns,
-        ],
-        { concurrency: "unbounded" },
+      const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+      const withLock = executor.withLock;
+      const threadLocked = yield* Deferred.make<void>();
+      const releaseThread = yield* Deferred.make<void>();
+      const recoveriesWaiting = yield* Deferred.make<void>();
+      const holdThread = yield* withLock(
+        threadId,
+        Deferred.succeed(threadLocked, undefined).pipe(
+          Effect.andThen(Deferred.await(releaseThread)),
+        ),
+      ).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(threadLocked);
+      let lockRequests = 0;
+      const observeLock: ThreadCommandExecutor.ThreadCommandExecutor["Service"]["withLock"] = (
+        key,
+        effect,
+      ) => {
+        if (key !== threadId || ++lockRequests !== 2) return withLock(key, effect);
+        return Deferred.succeed(recoveriesWaiting, undefined).pipe(
+          Effect.andThen(withLock(key, effect)),
+        );
+      };
+      const lockSpy = vi.spyOn(executor, "withLock").mockImplementation(observeLock);
+      yield* Effect.gen(function* () {
+        const fiber = yield* Effect.all(
+          [orchestrator.resumeQueuedRuns, orchestrator.resumeQueuedRuns],
+          { concurrency: "unbounded" },
+        ).pipe(Effect.withTracer(tracer), Effect.forkChild({ startImmediately: true }));
+        const bothWaiting = yield* Effect.raceFirst(
+          Deferred.await(recoveriesWaiting).pipe(Effect.as(true)),
+          Fiber.join(fiber).pipe(Effect.as(false)),
+        );
+        assert.isTrue(bothWaiting, "Both recoveries must wait for the thread lock");
+        assert.equal((yield* runFor("queued")).status, "queued");
+        yield* Deferred.succeed(releaseThread, undefined);
+        yield* Fiber.join(fiber);
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            lockSpy.mockRestore();
+          }),
+        ),
       );
+      yield* Fiber.join(holdThread);
       assert.equal((yield* runFor("queued")).status, "starting");
-      assert.equal((yield* runFor("queued")).id, queued.id);
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const starts = yield* outbox.listByCommandId(
+        CommandId.make(`command:system:start-queued:${queued.id}`),
+      );
+      assert.deepEqual(
+        starts.map((effect) => effect.request),
+        [{ type: "provider-turn.start", runId: queued.id }],
+      );
     }),
+  );
+
+  it.effect.each(["before lookup", "after lookup"] as const)(
+    "holds editable startup messages when their provider disappears %s",
+    (timing) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const registry = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
+        const threadId = ThreadId.make(`runtime-layer-startup-provider-unavailable:${timing}`);
+        const { send, runFor } = yield* queueTestThread(threadId);
+        yield* send("active", "user", true);
+        yield* send("queued", "user", false);
+        yield* send("later", "user", false);
+        const active = yield* runFor("active");
+        const queued = yield* runFor("queued");
+        const now = yield* DateTime.now;
+        yield* projections.apply({
+          id: EventId.make(`${threadId}:completed`),
+          type: "run.updated",
+          threadId,
+          runId: active.id,
+          occurredAt: now,
+          payload: { ...active, status: "completed", startedAt: now, completedAt: now },
+        });
+        const getInstance = registry.getInstance;
+        let providerAvailable = timing === "after lookup";
+        let traced = false;
+        const tracer = Tracer.make({
+          span: (options) => {
+            const span = new Tracer.NativeSpan(options);
+            if (options.name !== "Orchestrator.traceStartupQueuedRun") return span;
+            const attribute = span.attribute.bind(span);
+            span.attribute = (key, value) => {
+              if (key === "orchestration_v2.run_id" && value === queued.id) {
+                traced = true;
+                providerAvailable = false;
+              }
+              attribute(key, value);
+            };
+            return span;
+          },
+        });
+        yield* Effect.acquireUseRelease(
+          Effect.sync(() =>
+            Object.assign(registry, {
+              getInstance: (id: ProviderInstanceId) =>
+                !providerAvailable && id === queued.providerInstanceId
+                  ? Effect.undefined
+                  : getInstance(id),
+            }),
+          ),
+          () => orchestrator.resumeQueuedRuns.pipe(Effect.withTracer(tracer)),
+          () => Effect.sync(() => Object.assign(registry, { getInstance })),
+        );
+
+        assert.equal(traced, timing === "after lookup");
+        assert.deepInclude(yield* runFor("queued"), { status: "queued", queueHeld: true });
+        assert.deepInclude(yield* runFor("later"), { status: "queued", queueHeld: true });
+        const held = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(
+          held.messages.find((message) => message.id === queued.userMessageId)?.text,
+          "queued",
+        );
+        yield* orchestrator.dispatch({
+          type: "queued-run.edit",
+          commandId: CommandId.make(`${threadId}:edit`),
+          threadId,
+          runId: queued.id,
+          text: "Edited while held",
+        });
+        yield* orchestrator.dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make(`${threadId}:resume`),
+          threadId,
+        });
+        assert.equal((yield* runFor("queued")).status, "starting");
+        assert.equal((yield* runFor("later")).status, "queued");
+        const resumed = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(
+          resumed.messages.find((message) => message.id === queued.userMessageId)?.text,
+          "Edited while held",
+        );
+      }),
   );
 
   it.effect("keeps queued recovery alive when settings cannot be read", () =>
@@ -5708,6 +5836,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       assert.isTrue(attempted);
       const queued = yield* runFor("queued");
       assert.equal(queued.status, "queued");
+      assert.isTrue(queued.queueHeld);
       yield* orchestrator.dispatch({
         type: "queued-run.cancel",
         commandId: CommandId.make(`${threadId}:cancel`),
