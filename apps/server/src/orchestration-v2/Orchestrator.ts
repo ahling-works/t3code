@@ -2610,7 +2610,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const run = nextQueuedRun(projection);
     if (run === undefined) return;
     const providerAvailable =
-      Option.isNone(providerInstanceRegistry) ||
+      Option.isSome(providerInstanceRegistry) &&
       (yield* providerInstanceRegistry.value.getInstance(run.providerInstanceId)) !== undefined;
     if (!providerAvailable) {
       const now = yield* DateTime.now;
