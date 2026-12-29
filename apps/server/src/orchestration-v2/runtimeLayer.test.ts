@@ -33,6 +33,7 @@ import {
   ProviderTurnId,
   RunId,
   ScheduledTaskId,
+  ServerSettingsError,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -304,7 +305,7 @@ const layerTest = Layer.mergeAll(
   Layer.provide(SqlitePersistence.layerMemory),
   Layer.provide(layerCheckpointStoreTest),
   Layer.provide(layerServerConfig),
-  Layer.provide(ServerSettings.layerTest()),
+  Layer.provideMerge(ServerSettings.layerTest()),
   Layer.provide(layerTestProviderInstanceRegistry),
   Layer.provide(layerGitWorkflowTest),
   Layer.provide(layerProjectServiceTest),
@@ -5540,6 +5541,58 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         });
       return { send, runFor, end, startedRunIds, releasedAfter, awaitHeld };
     });
+
+  it.effect("keeps queued recovery alive when settings cannot be read", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const threadId = ThreadId.make("runtime-layer-queued-settings-failure");
+      const { send, runFor } = yield* queueTestThread(threadId);
+      yield* send("active", "user", true);
+      yield* send("queued", "user", false);
+      const active = yield* runFor("active");
+      const now = yield* DateTime.now;
+      yield* projections.apply({
+        id: EventId.make(`${threadId}:completed`),
+        type: "run.updated",
+        threadId,
+        runId: active.id,
+        occurredAt: now,
+        payload: { ...active, status: "completed", startedAt: now, completedAt: now },
+      });
+      assert.isTrue(yield* projections.canStartQueuedRun(threadId));
+
+      const originalRead = settings.getSettings;
+      let attempted = false;
+      const failedRead = Effect.sync(() => {
+        attempted = true;
+      }).pipe(
+        Effect.andThen(
+          Effect.fail(
+            new ServerSettingsError({ settingsPath: "settings.json", operation: "read-secret" }),
+          ),
+        ),
+      );
+      yield* Effect.acquireUseRelease(
+        Effect.sync(() => Object.assign(settings, { getSettings: failedRead })),
+        () => orchestrator.resumeQueuedRuns,
+        () =>
+          Effect.sync(() => {
+            Object.assign(settings, { getSettings: originalRead });
+          }),
+      );
+      assert.isTrue(attempted);
+      const queued = yield* runFor("queued");
+      assert.equal(queued.status, "queued");
+      yield* orchestrator.dispatch({
+        type: "queued-run.cancel",
+        commandId: CommandId.make(`${threadId}:cancel`),
+        threadId,
+        runId: queued.id,
+      });
+    }),
+  );
 
   it.effect("releases held agent messages once a later run completes, not the user's", () =>
     Effect.gen(function* () {

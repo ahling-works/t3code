@@ -675,27 +675,37 @@ it.effect.each([
   { scenario: "interrupted worktree setup", status: "preparing", creator: "user", held: false },
   { scenario: "failed worktree setup", status: "failed", creator: "user", held: false },
   { scenario: "an interrupted turn", status: "interrupted", creator: "user", held: false },
-  { scenario: "a pending recovered question", status: "completed", creator: "user", held: false },
+  { scenario: "a pending message question", status: "completed", creator: "user", held: false },
+  { scenario: "a pending live question", status: "completed", creator: "user", held: false },
 ] as const)("holds later queued work after $scenario", ({ scenario, status, creator, held }) => {
   const threadId = ThreadId.make("thread_recovery_queue_positions");
   const priorRunId = RunId.make("run_recovery_prior");
   const queuedRunId = RunId.make("run_recovery_queued");
   const priorMessageId = MessageId.make("message_recovery_prior");
   const queuedMessageId = MessageId.make("message_recovery_queued");
+  const requestId = RuntimeRequestId.make("request_recovery_pending");
+  const nodeId = NodeId.make("node_recovery_pending");
+  const liveQuestion = scenario === "a pending live question";
   const timestamp = "2026-01-01T00:00:00Z";
   let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
     null;
   const projection = {
-    thread: { id: threadId, worktreePath: null },
+    thread: {
+      id: threadId,
+      worktreePath: null,
+      lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+    },
     runtimeRequests:
-      scenario === "a pending recovered question"
+      liveQuestion || scenario === "a pending message question"
         ? [
             {
-              id: RuntimeRequestId.make("request_recovery_pending"),
-              nodeId: NodeId.make("node_recovery_pending"),
+              id: requestId,
+              nodeId,
               kind: "user_input",
               status: "pending",
-              responseCapability: { type: "message" },
+              responseCapability: liveQuestion
+                ? { type: "live", providerSessionId: ProviderSessionId.make("session_recovery") }
+                : { type: "message" },
             },
           ]
         : [],
@@ -741,7 +751,16 @@ it.effect.each([
       { id: priorMessageId, createdBy: creator },
       { id: queuedMessageId, createdBy: "user" },
     ],
-    turnItems: [],
+    turnItems: liveQuestion
+      ? [
+          {
+            type: "user_input_request",
+            requestId,
+            nodeId,
+            questions: [{ id: "option", header: "Option", question: "Which option?", options: [] }],
+          },
+        ]
+      : [],
   } as unknown as OrchestrationV2ThreadProjection;
   const layer = ProviderRuntimeRecovery.layer.pipe(
     Layer.provide(ServerSettings.layerTest()),
@@ -773,7 +792,12 @@ it.effect.each([
 
   return Effect.gen(function* () {
     yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
-    const updates = (committedInput?.events ?? []).filter((event) => event.type === "run.updated");
+    const events = committedInput?.events ?? [];
+    if (liveQuestion) {
+      const recoveredQuestion = events.find((event) => event.type === "runtime-request.updated");
+      assert.equal(recoveredQuestion?.payload.responseCapability.type, "message");
+    }
+    const updates = events.filter((event) => event.type === "run.updated");
     assert.include(updates.find((event) => event.runId === queuedRunId)?.payload, {
       status: "queued",
       queuePosition: 2,
