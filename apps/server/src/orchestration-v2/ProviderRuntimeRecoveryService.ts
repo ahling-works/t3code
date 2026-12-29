@@ -183,7 +183,7 @@ function latestStartedRun(
 
 function canReleaseQueueOnStartup(input: {
   readonly trigger: "startup" | "shutdown";
-  readonly runs: OrchestrationV2ThreadProjection["runs"];
+  readonly projection: ProjectionStore.ProjectionRuntimeRecoveryState;
   readonly pendingRequests: OrchestrationV2ThreadProjection["runtimeRequests"];
   readonly runsToReconcile: number;
   readonly recoveredQuestions: number;
@@ -191,7 +191,8 @@ function canReleaseQueueOnStartup(input: {
   if (input.trigger !== "startup" || input.runsToReconcile > 0 || input.recoveredQuestions > 0) {
     return false;
   }
-  const latestStatus = latestExecutedRun(input.runs)?.status;
+  const latestStatus =
+    input.projection.latestExecutedRunStatus ?? latestExecutedRun(input.projection.runs)?.status;
   return (
     latestStatus !== "failed" &&
     latestStatus !== "interrupted" &&
@@ -457,7 +458,7 @@ export const make = Effect.gen(function* () {
       }
       let queueMayStart = canReleaseQueueOnStartup({
         trigger,
-        runs: projection.runs,
+        projection,
         pendingRequests,
         runsToReconcile: runs.length + bufferedMessageIds.size,
         recoveredQuestions: questions.length,

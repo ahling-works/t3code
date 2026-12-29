@@ -313,7 +313,7 @@ export type ProjectionRuntimeRecoveryState = Pick<
   | "runtimeRequests"
   | "messages"
   | "turnItems"
->;
+> & { readonly latestExecutedRunStatus?: OrchestrationV2Run["status"] | null };
 
 export type ProjectionPendingUserInputs = Pick<
   OrchestrationV2ThreadProjection,
@@ -4557,9 +4557,31 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     const getRuntimeRecoveryProjection: ProjectionStoreV2Shape["getRuntimeRecoveryProjection"] =
       Effect.fn("ProjectionStore.getRuntimeRecoveryProjection")(
         function* (threadId) {
-          const threadRows = yield* sql<PayloadRow>`
-            SELECT payload_json FROM orchestration_v2_projection_threads
-            WHERE thread_id = ${threadId}
+          const threadRows = yield* sql<
+            PayloadRow & {
+              readonly latest_executed_run_status: OrchestrationV2Run["status"] | null;
+            }
+          >`
+            SELECT thread.payload_json,
+              CASE WHEN EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_runs AS queued
+                WHERE queued.thread_id = thread.thread_id AND queued.status = 'queued'
+                  AND json_extract(queued.payload_json, '$.queueHeld') IS NOT 1
+              ) THEN (
+                -- Match latestExecutedRun without decoding runs outside the recovery projection.
+                SELECT executed.status FROM orchestration_v2_projection_runs AS executed
+                WHERE executed.thread_id = thread.thread_id AND executed.status <> 'queued'
+                  AND (
+                    executed.status <> 'cancelled' OR CASE WHEN json_valid(executed.payload_json)
+                      THEN json_extract(executed.payload_json, '$.startedAt') IS NOT NULL
+                      ELSE 0 END
+                  )
+                ORDER BY executed.completed_at IS NULL DESC, executed.completed_at DESC,
+                  executed.ordinal DESC, executed.run_id DESC
+                LIMIT 1
+              ) END AS latest_executed_run_status
+            FROM orchestration_v2_projection_threads AS thread
+            WHERE thread.thread_id = ${threadId}
           `;
           if (threadRows[0] === undefined) {
             return yield* new ProjectionStoreThreadNotFoundError({ threadId });
@@ -4878,6 +4900,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             runtimeRequests,
             messages,
             turnItems,
+            latestExecutedRunStatus: threadRows[0].latest_executed_run_status,
           } satisfies ProjectionRuntimeRecoveryState;
         },
         (effect, threadId) =>

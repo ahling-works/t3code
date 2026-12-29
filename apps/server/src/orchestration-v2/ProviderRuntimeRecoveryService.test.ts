@@ -669,14 +669,14 @@ it.effect.each([
 });
 
 it.effect.each([
-  ["a retryable start", "starting", "user", false],
-  ["an earlier held message", "queued", "user", true],
-  ["an earlier agent message", "queued", "agent", false],
-  ["interrupted worktree setup", "preparing", "user", false],
-  ["failed worktree setup", "failed", "user", false],
-  ["an interrupted turn", "interrupted", "user", false],
-  ["a pending recovered question", "completed", "user", false],
-] as const)("holds later queued work after %s", (scenario, status, creator, held) => {
+  { scenario: "a retryable start", status: "starting", creator: "user", held: false },
+  { scenario: "an earlier held message", status: "queued", creator: "user", held: true },
+  { scenario: "an earlier agent message", status: "queued", creator: "agent", held: false },
+  { scenario: "interrupted worktree setup", status: "preparing", creator: "user", held: false },
+  { scenario: "failed worktree setup", status: "failed", creator: "user", held: false },
+  { scenario: "an interrupted turn", status: "interrupted", creator: "user", held: false },
+  { scenario: "a pending recovered question", status: "completed", creator: "user", held: false },
+] as const)("holds later queued work after $scenario", ({ scenario, status, creator, held }) => {
   const threadId = ThreadId.make("thread_recovery_queue_positions");
   const priorRunId = RunId.make("run_recovery_prior");
   const queuedRunId = RunId.make("run_recovery_queued");

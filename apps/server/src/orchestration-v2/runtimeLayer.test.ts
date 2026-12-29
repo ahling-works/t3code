@@ -5379,6 +5379,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           assert.equal(yield* Queue.take(promotedRunIds), queuedRun.id);
           return;
         }
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const recovery = yield* projections.getRuntimeRecoveryProjection(threadId);
+        assert.equal(recovery.latestExecutedRunStatus, "failed");
         yield* orchestrator.resumeQueuedRuns;
         const after = yield* orchestrator.getThreadProjection(threadId);
         assert.equal(after.runs.find((run) => run.id === queuedRun.id)?.status, "queued");
@@ -6419,12 +6422,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         yield* recovery.reconcile("startup");
         const maintenance = yield* ProjectionReplay.ProjectionReplay;
         assert.isTrue((yield* maintenance.rebuild).valid);
-        const projections = yield* ProjectionStore.ProjectionStoreV2;
-        const resumable = yield* Effect.filter(
-          yield* projections.getRecoveryThreadIds("queued-runs"),
-          (candidate) => projections.canStartQueuedRun(candidate),
-        );
-        assert.equal(yield* orchestrator.resumeQueuedRuns, 0, resumable.join(", "));
+        assert.equal(yield* orchestrator.resumeQueuedRuns, 0);
         const held = yield* orchestrator.getThreadProjection(threadId);
         assert.deepEqual(
           held.runs.map((run) => run.status),
