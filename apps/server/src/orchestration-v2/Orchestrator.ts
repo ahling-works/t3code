@@ -85,6 +85,7 @@ import {
   pendingBackgroundTurnItems,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Context from "effect/Context";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -192,6 +193,13 @@ import {
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
+
+const StartupQueueRecovery = Context.Reference<boolean>(
+  "t3/orchestration-v2/StartupQueueRecovery",
+  {
+    defaultValue: () => false,
+  },
+);
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -1595,11 +1603,43 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
-  const failQueuedRunStart = Effect.fn("Orchestrator.failQueuedRunStart")(function* (
+  const holdStartupQueuedRuns = Effect.fn("Orchestrator.holdStartupQueuedRuns")(function* (
     threadId: ThreadId,
-    cause: unknown,
+    runs: ReadonlyArray<OrchestrationV2Run>,
+  ) {
+    const pending = runs.filter((run) => run.status === "queued" && run.queueHeld !== true);
+    if (pending.length === 0) return;
+    const now = yield* DateTime.now;
+    yield* writeSystemEvents(
+      pending.map((run) => ({
+        type: "run.updated" as const,
+        threadId,
+        runId: run.id,
+        providerInstanceId: run.providerInstanceId,
+        occurredAt: now,
+        payload: { ...run, queueHeld: true },
+      })),
+    );
+  });
+
+  const holdStartupQueueAfterFailure = Effect.fn("Orchestrator.holdStartupQueueAfterFailure")(
+    function* (threadId: ThreadId) {
+      const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+      yield* holdStartupQueuedRuns(threadId, runs);
+      yield* Effect.logWarning("Held queued V2 runs after a startup dispatch failure", {
+        threadId,
+      });
+    },
+  );
+
+  const failQueuedRunStart = Effect.fn("Orchestrator.failQueuedRunStart")(function* <E>(
+    threadId: ThreadId,
+    cause: E,
     queuedRunId?: RunId,
   ) {
+    if (yield* StartupQueueRecovery) {
+      return yield* Effect.fail(cause);
+    }
     const projection = yield* projectionStore.getThreadRecords(
       threadId,
       ["runs", "nodes", "attempts", "providerThreads", "turnItems", "messages"],
@@ -1633,6 +1673,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       cause: failureCause,
       code: handoffUnsupported ? "context_handoff_unsupported" : "queued_start_failed",
       class: handoffUnsupported ? "validation_error" : "unknown",
+    });
+    yield* Effect.logWarning("Failed to start queued V2 run", {
+      threadId,
+      runId: queuedRun.id,
+      failureCode: failure.code,
     });
     yield* writeSystemEvents([
       ...(attempt !== undefined && rootNode !== undefined
@@ -2569,22 +2614,88 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
+  const traceStartupQueuedRun = Effect.fn("Orchestrator.traceStartupQueuedRun")(function* (
+    run: OrchestrationV2Run,
+  ) {
+    const now = yield* DateTime.now;
+    yield* Effect.annotateCurrentSpan({
+      "orchestration_v2.run_id": run.id,
+      "orchestration_v2.queue_age_ms": Math.max(
+        0,
+        DateTime.toEpochMillis(now) - DateTime.toEpochMillis(run.requestedAt),
+      ),
+      "orchestration_v2.queue_dispatch_reason": "startup-recovery",
+      "orchestration_v2.queue_dispatch_attempt": true,
+    });
+  });
+
+  // Queue recovery already has a startup span; only the best-effort trace owns a child span.
+  const resumeStartupQueuedRun = Effect.fnUntraced(
+    function* (threadId: ThreadId) {
+      if (!(yield* projectionStore.canStartQueuedRun(threadId))) return false;
+      const projection = yield* readCommandProjection(threadId);
+      if (
+        projection.thread.archivedAt !== null ||
+        projection.thread.deletedAt !== null ||
+        projection.runs.some(isActiveRun)
+      ) {
+        return false;
+      }
+      const [run] = queuedRunsInDeliveryOrder(projection);
+      if (run === undefined) return false;
+      if (run.queueHeld === true) {
+        yield* holdStartupQueuedRuns(threadId, projection.runs);
+        return false;
+      }
+      const { instanceId } = queuedRunModelSelection(projection, run);
+      const provider = yield* providerAdapters.get(instanceId).pipe(Effect.result);
+      if (Result.isFailure(provider)) {
+        yield* holdStartupQueuedRuns(threadId, projection.runs);
+        return false;
+      }
+
+      yield* traceStartupQueuedRun(run).pipe(Effect.ignoreCause);
+      yield* startNextQueuedRun(threadId).pipe(Effect.provideService(StartupQueueRecovery, true));
+      return true;
+    },
+    (effect, threadId) =>
+      effect.pipe(
+        Effect.tapCauseIf(
+          (cause) => !Cause.hasInterruptsOnly(cause),
+          () =>
+            holdStartupQueueAfterFailure(threadId).pipe(
+              Effect.catchCauseIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                (cause) =>
+                  Effect.logWarning(
+                    "Failed to hold queued V2 runs after a startup dispatch failure",
+                    {
+                      threadId,
+                      reasons: cause.reasons.map((reason) => reason._tag),
+                    },
+                  ),
+              ),
+            ),
+        ),
+      ),
+  );
+
   const resumeQueuedRuns = Effect.gen(function* () {
     const threadIds = yield* projectionStore.getRecoveryThreadIds("queued-runs");
     let resumed = 0;
     for (const threadId of threadIds) {
-      const resumedThread = yield* Effect.gen(function* () {
-        if (!(yield* projectionStore.canStartQueuedRun(threadId))) return false;
-        yield* threadDispatch.withLock(threadId, startNextQueuedRun(threadId));
-        return true;
-      }).pipe(
-        Effect.catch((cause) =>
-          Effect.logWarning("Failed to resume queued V2 run after recovery", {
-            threadId,
-            cause,
-          }).pipe(Effect.as(false)),
-        ),
-      );
+      const resumedThread = yield* threadDispatch
+        .withLock(threadId, resumeStartupQueuedRun(threadId))
+        .pipe(
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              Effect.logWarning("Failed to resume queued V2 run after recovery", {
+                threadId,
+                reasons: cause.reasons.map((reason) => reason._tag),
+              }).pipe(Effect.as(false)),
+          ),
+        );
       if (resumedThread) {
         resumed += 1;
       }

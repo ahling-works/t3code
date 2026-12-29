@@ -65,6 +65,8 @@ it.effect("expires orphaned runtime requests before command readiness", () => {
         }),
         Layer.mock(EffectOutbox.EffectOutboxV2)({
           reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+          cancelUnsettled: () => Effect.succeed([]),
+          signalCancellations: () => Effect.void,
         }),
       ),
     ),
@@ -583,7 +585,7 @@ it.effect.each([
     ],
     subagents: [],
     messages:
-      status === "starting"
+      status === "starting" || status === "queued"
         ? [
             {
               id: MessageId.make("message_queued_restart"),
@@ -625,6 +627,8 @@ it.effect.each([
         }),
         Layer.mock(EffectOutbox.EffectOutboxV2)({
           reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+          cancelUnsettled: () => Effect.succeed([]),
+          signalCancellations: () => Effect.void,
         }),
       ),
     ),
@@ -635,30 +639,174 @@ it.effect.each([
       yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
     assert.equal(summary.terminalizedRuns, terminalized ? 1 : 0);
     const command = committedInput;
+    if (scenario === "queued") {
+      // The run stays queued and unheld because reconciliation never rewrites it.
+      assert.isNull(command);
+      return;
+    }
     assert.isNotNull(command);
     if (command === null) return;
     const runEvent = command.events.find((event) => event.type === "run.updated");
     const attemptEvent = command.events.find((event) => event.type === "run-attempt.updated");
     const nodeEvent = command.events.find((event) => event.type === "node.updated");
-    assert.equal(
-      runEvent?.type === "run.updated" ? runEvent.payload.status : null,
-      terminalized ? "cancelled" : "queued",
-    );
+    assert.equal(runEvent?.payload.status, terminalized ? "cancelled" : "queued");
     assert.isEmpty(command.effects);
     if (terminalized) {
+      assert.equal(attemptEvent?.payload.status, "cancelled");
       assert.equal(
-        attemptEvent?.type === "run-attempt.updated" ? attemptEvent.payload.status : null,
-        "cancelled",
-      );
-      assert.equal(
-        nodeEvent?.type === "node.updated" ? nodeEvent.payload.status : null,
+        nodeEvent?.payload.status ?? null,
         scenario === "starting-own-request" ? null : "cancelled",
       );
     } else {
-      assert.equal(runEvent?.type === "run.updated" ? runEvent.payload.queuePosition : null, 1);
-      assert.equal(runEvent?.type === "run.updated" ? runEvent.payload.queueHeld : false, true);
+      assert.equal(runEvent?.payload.queuePosition, 1);
+      assert.equal(runEvent?.payload.queueHeld, true);
       assert.isUndefined(attemptEvent);
       assert.isUndefined(nodeEvent);
+    }
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect.each([
+  { scenario: "a retryable start", status: "starting", creator: "user", held: false },
+  { scenario: "an earlier held message", status: "queued", creator: "user", held: true },
+  { scenario: "an earlier agent message", status: "queued", creator: "agent", held: false },
+  { scenario: "interrupted worktree setup", status: "preparing", creator: "user", held: false },
+  { scenario: "failed worktree setup", status: "failed", creator: "user", held: false },
+  { scenario: "an interrupted turn", status: "interrupted", creator: "user", held: false },
+  { scenario: "a pending message question", status: "completed", creator: "user", held: false },
+  { scenario: "a pending live question", status: "completed", creator: "user", held: false },
+] as const)("holds later queued work after $scenario", ({ scenario, status, creator, held }) => {
+  const threadId = ThreadId.make("thread_recovery_queue_positions");
+  const priorRunId = RunId.make("run_recovery_prior");
+  const queuedRunId = RunId.make("run_recovery_queued");
+  const priorMessageId = MessageId.make("message_recovery_prior");
+  const queuedMessageId = MessageId.make("message_recovery_queued");
+  const requestId = RuntimeRequestId.make("request_recovery_pending");
+  const nodeId = NodeId.make("node_recovery_pending");
+  const liveQuestion = scenario === "a pending live question";
+  const timestamp = "2026-01-01T00:00:00Z";
+  let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
+    null;
+  const projection = {
+    thread: {
+      id: threadId,
+      worktreePath: null,
+      lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+    },
+    runtimeRequests:
+      liveQuestion || scenario === "a pending message question"
+        ? [
+            {
+              id: requestId,
+              nodeId,
+              kind: "user_input",
+              status: "pending",
+              responseCapability: liveQuestion
+                ? { type: "live", providerSessionId: ProviderSessionId.make("session_recovery") }
+                : { type: "message" },
+            },
+          ]
+        : [],
+    providerSessions: [],
+    providerThreads: [],
+    providerTurns: [],
+    runs: [
+      {
+        id: priorRunId,
+        status,
+        ordinal: 1,
+        startedAt: status === "interrupted" || status === "completed" ? timestamp : null,
+        completedAt:
+          status === "failed" || status === "interrupted" || status === "completed"
+            ? timestamp
+            : null,
+        activeAttemptId: RunAttemptId.make("attempt_recovery_prior"),
+        userMessageId: priorMessageId,
+        queueHeld: held,
+        queuePosition: 1,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        ...(status === "preparing" || status === "failed"
+          ? {
+              workspacePreparation: { type: "worktree", baseRef: "main", startFromOrigin: false },
+            }
+          : {}),
+      },
+      {
+        id: queuedRunId,
+        status: "queued",
+        ordinal: 2,
+        startedAt: null,
+        userMessageId: queuedMessageId,
+        queueHeld: false,
+        queuePosition: status === "starting" ? 1 : 2,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+      },
+    ],
+    attempts: [],
+    nodes: [],
+    subagents: [],
+    messages: [
+      { id: priorMessageId, createdBy: creator },
+      { id: queuedMessageId, createdBy: "user" },
+    ],
+    turnItems: liveQuestion
+      ? [
+          {
+            type: "user_input_request",
+            requestId,
+            nodeId,
+            questions: [{ id: "option", header: "Option", question: "Which option?", options: [] }],
+          },
+        ]
+      : [],
+  } as unknown as OrchestrationV2ThreadProjection;
+  const layer = ProviderRuntimeRecovery.layer.pipe(
+    Layer.provide(ServerSettings.layerTest()),
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getRecoveryThreadIds: () => Effect.succeed([threadId]),
+          getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+          getMessagesById: () =>
+            Effect.succeed(new Map(projection.messages.map((message) => [message.id, message]))),
+          getThreadRecords: () => Effect.succeed(projection),
+        }),
+        Layer.mock(EventSink.EventSinkV2)({
+          commitCommand: (input) => {
+            committedInput = input;
+            return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+          },
+        }),
+        IdAllocator.layer,
+        Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+          runRecoveryOnce: Effect.succeed(false),
+        }),
+        Layer.mock(EffectOutbox.EffectOutboxV2)({
+          reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+        }),
+      ),
+    ),
+  );
+
+  return Effect.gen(function* () {
+    yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+    const events = committedInput?.events ?? [];
+    if (liveQuestion) {
+      const recoveredQuestion = events.find((event) => event.type === "runtime-request.updated");
+      assert.equal(recoveredQuestion?.payload.responseCapability.type, "message");
+    }
+    const updates = events.filter((event) => event.type === "run.updated");
+    assert.include(updates.find((event) => event.runId === queuedRunId)?.payload, {
+      status: "queued",
+      queuePosition: 2,
+      queueHeld: true,
+    });
+    if (status === "starting") {
+      assert.include(updates.find((event) => event.runId === priorRunId)?.payload, {
+        status: "queued",
+        queuePosition: 1,
+        queueHeld: true,
+      });
     }
   }).pipe(Effect.provide(layer));
 });

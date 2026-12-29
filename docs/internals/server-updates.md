@@ -70,8 +70,10 @@ Restart continuation is an environment-owned preference, on by default. A
 opt-out. The
 [v2 recovery service](../../apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts)
 requires matching durable run, provider thread, session, and native resume identity.
-Queued runs never started, so recovery holds them and continues the run they wait
-behind. A settled run qualifies only when the restart cancels work the agent waits on
+Recovery holds queued runs after normal shutdown. After a crash on an idle thread, startup may
+resume the first safe queued run. An unavailable provider or a dispatch error leaves the waiting
+messages held and editable for Resume.
+A settled run qualifies only when the restart cancels work the agent waits on
 (a subagent, a background task, or a shell or monitor the agent marked with
 `t3_background_wait`) and its session was live, so stale records from an older crash
 never wake it. Its continuation prompt is the note of what will not report back. An
