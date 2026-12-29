@@ -627,6 +627,8 @@ it.effect.each([
         }),
         Layer.mock(EffectOutbox.EffectOutboxV2)({
           reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+          cancelUnsettled: () => Effect.succeed([]),
+          signalCancellations: () => Effect.void,
         }),
       ),
     ),
@@ -637,31 +639,27 @@ it.effect.each([
       yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
     assert.equal(summary.terminalizedRuns, terminalized ? 1 : 0);
     const command = committedInput;
+    if (scenario === "queued") {
+      // The run stays queued and unheld because reconciliation never rewrites it.
+      assert.isNull(command);
+      return;
+    }
     assert.isNotNull(command);
     if (command === null) return;
     const runEvent = command.events.find((event) => event.type === "run.updated");
     const attemptEvent = command.events.find((event) => event.type === "run-attempt.updated");
     const nodeEvent = command.events.find((event) => event.type === "node.updated");
-    assert.equal(
-      runEvent?.type === "run.updated" ? runEvent.payload.status : null,
-      terminalized ? "cancelled" : "queued",
-    );
+    assert.equal(runEvent?.payload.status, terminalized ? "cancelled" : "queued");
     assert.isEmpty(command.effects);
     if (terminalized) {
+      assert.equal(attemptEvent?.payload.status, "cancelled");
       assert.equal(
-        attemptEvent?.type === "run-attempt.updated" ? attemptEvent.payload.status : null,
-        "cancelled",
-      );
-      assert.equal(
-        nodeEvent?.type === "node.updated" ? nodeEvent.payload.status : null,
+        nodeEvent?.payload.status ?? null,
         scenario === "starting-own-request" ? null : "cancelled",
       );
     } else {
-      assert.equal(runEvent?.type === "run.updated" ? runEvent.payload.queuePosition : null, 1);
-      assert.equal(
-        runEvent?.type === "run.updated" ? runEvent.payload.queueHeld : false,
-        scenario !== "queued",
-      );
+      assert.equal(runEvent?.payload.queuePosition, 1);
+      assert.equal(runEvent?.payload.queueHeld, true);
       assert.isUndefined(attemptEvent);
       assert.isUndefined(nodeEvent);
     }
