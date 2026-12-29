@@ -122,6 +122,7 @@ class T3ComposerEditorView(context: Context, appContext: AppContext) : ExpoView(
         context,
         object : GestureDetector.SimpleOnGestureListener() {
           override fun onDown(event: MotionEvent) = true
+
           override fun onSingleTapUp(event: MotionEvent): Boolean {
             val offset = editor.getOffsetForPosition(event.x, event.y)
             val token =
@@ -176,6 +177,7 @@ class T3ComposerEditorView(context: Context, appContext: AppContext) : ExpoView(
           count: Int,
           after: Int
         ) = Unit
+
         override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) = Unit
 
         override fun afterTextChanged(editable: Editable?) {
@@ -662,6 +664,7 @@ internal class SelectionAwareEditText(
         afterLength: Int
       ): Boolean = deleteAdjacentChip(beforeLength, afterLength) ||
         super.deleteSurroundingText(beforeLength, afterLength)
+
       override fun deleteSurroundingTextInCodePoints(
         beforeLength: Int,
         afterLength: Int
@@ -669,6 +672,7 @@ internal class SelectionAwareEditText(
         super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
     }
   }
+
   override fun onSelectionChanged(selStart: Int, selEnd: Int) {
     super.onSelectionChanged(selStart, selEnd)
     selectionListener?.invoke(selStart, selEnd)
