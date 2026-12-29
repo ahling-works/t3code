@@ -5550,21 +5550,11 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const threadId = ThreadId.make("runtime-layer-queued-startup-trace");
       const { send, runFor } = yield* queueTestThread(threadId);
       yield* send("active", "user", true);
-      yield* send("held", "user", false);
       yield* send("queued", "user", false);
       yield* TestClock.adjust("5 seconds");
       const active = yield* runFor("active");
-      const held = yield* runFor("held");
       const queued = yield* runFor("queued");
       const now = yield* DateTime.now;
-      yield* projections.apply({
-        id: EventId.make(`${threadId}:held`),
-        type: "run.updated",
-        threadId,
-        runId: held.id,
-        occurredAt: now,
-        payload: { ...held, queueHeld: true },
-      });
       yield* projections.apply({
         id: EventId.make(`${threadId}:completed`),
         type: "run.updated",
@@ -5584,7 +5574,6 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       });
       yield* orchestrator.resumeQueuedRuns.pipe(Effect.withTracer(tracer));
 
-      assert.equal((yield* runFor("held")).status, "queued");
       assert.equal((yield* runFor("queued")).status, "starting");
       const span = spans.find(
         (candidate) =>
@@ -5601,6 +5590,78 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         "startup-recovery",
       );
       assert.equal(span.attributes.get("orchestration_v2.queue_redispatch"), true);
+    }),
+  );
+
+  it.effect("keeps later startup queue entries held behind an earlier held entry", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("runtime-layer-queued-startup-hold-order");
+      const { send, runFor } = yield* queueTestThread(threadId);
+      yield* send("active", "user", true);
+      yield* send("held", "user", false);
+      yield* send("queued", "user", false);
+      const active = yield* runFor("active");
+      const held = yield* runFor("held");
+      const now = yield* DateTime.now;
+      yield* projections.apply({
+        id: EventId.make(`${threadId}:held`),
+        type: "run.updated",
+        threadId,
+        runId: held.id,
+        occurredAt: now,
+        payload: { ...held, queueHeld: true },
+      });
+      yield* projections.apply({
+        id: EventId.make(`${threadId}:completed`),
+        type: "run.updated",
+        threadId,
+        runId: active.id,
+        occurredAt: now,
+        payload: { ...active, status: "completed", startedAt: now, completedAt: now },
+      });
+      yield* orchestrator.resumeQueuedRuns;
+      assert.equal((yield* runFor("held")).status, "queued");
+      assert.equal((yield* runFor("queued")).status, "queued");
+    }),
+  );
+
+  it.effect("starts once when startup tracing throws and recovery runs twice", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("runtime-layer-queued-startup-race");
+      const { send, runFor } = yield* queueTestThread(threadId);
+      yield* send("active", "user", true);
+      yield* send("queued", "user", false);
+      const active = yield* runFor("active");
+      const queued = yield* runFor("queued");
+      const now = yield* DateTime.now;
+      yield* (yield* ProjectionStore.ProjectionStoreV2).apply({
+        id: EventId.make(`${threadId}:completed`),
+        type: "run.updated",
+        threadId,
+        runId: active.id,
+        occurredAt: now,
+        payload: { ...active, status: "completed", startedAt: now, completedAt: now },
+      });
+      const tracer = Tracer.make({
+        span: (options) => {
+          if (options.name === "Orchestrator.traceStartupQueuedRun") {
+            throw new Error("trace failed");
+          }
+          return new Tracer.NativeSpan(options);
+        },
+      });
+      yield* Effect.all(
+        [
+          orchestrator.resumeQueuedRuns.pipe(Effect.withTracer(tracer)),
+          orchestrator.resumeQueuedRuns,
+        ],
+        { concurrency: "unbounded" },
+      );
+      assert.equal((yield* runFor("queued")).status, "starting");
+      assert.equal((yield* runFor("queued")).id, queued.id);
     }),
   );
 

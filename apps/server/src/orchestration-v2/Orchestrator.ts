@@ -193,6 +193,7 @@ import {
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -1127,6 +1128,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const providerSessions = yield* ProviderSessionManagerV2;
   const providerSwitchService = yield* ProviderSwitchServiceV2;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const providerInstanceRegistry = yield* Effect.serviceOption(
+    ProviderInstanceRegistry.ProviderInstanceRegistry,
+  );
   const runtimePolicy = yield* RuntimePolicyV2;
   const threadForkService = yield* ThreadForkServiceV2;
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
@@ -2586,8 +2590,44 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       return;
     }
+    const queuedRuns = queuedRunsInDeliveryOrder(projection);
+    if (queuedRuns[0]?.queueHeld === true) {
+      const now = yield* DateTime.now;
+      yield* writeSystemEvents(
+        queuedRuns
+          .filter((queuedRun) => queuedRun.queueHeld !== true)
+          .map((queuedRun) => ({
+            type: "run.updated" as const,
+            threadId,
+            runId: queuedRun.id,
+            providerInstanceId: queuedRun.providerInstanceId,
+            occurredAt: now,
+            payload: { ...queuedRun, queueHeld: true },
+          })),
+      );
+      return;
+    }
     const run = nextQueuedRun(projection);
     if (run === undefined) return;
+    const providerAvailable =
+      Option.isNone(providerInstanceRegistry) ||
+      (yield* providerInstanceRegistry.value.getInstance(run.providerInstanceId)) !== undefined;
+    if (!providerAvailable) {
+      const now = yield* DateTime.now;
+      yield* writeSystemEvents(
+        queuedRuns
+          .filter((queuedRun) => queuedRun.queueHeld !== true)
+          .map((queuedRun) => ({
+            type: "run.updated" as const,
+            threadId,
+            runId: queuedRun.id,
+            providerInstanceId: queuedRun.providerInstanceId,
+            occurredAt: now,
+            payload: { ...queuedRun, queueHeld: true },
+          })),
+      );
+      return;
+    }
 
     const now = yield* DateTime.now;
     yield* Effect.annotateCurrentSpan({
@@ -2610,7 +2650,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* threadDispatch.withLock(
           threadId,
           traceStartupQueuedRun(threadId).pipe(
-            Effect.ignore,
+            Effect.ignoreCause,
             Effect.andThen(startNextQueuedRun(threadId)),
           ),
         );
