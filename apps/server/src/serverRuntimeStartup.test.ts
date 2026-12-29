@@ -52,7 +52,8 @@ it.effect.each([
   "disabled-default",
   "launch-failure",
   "project-failure",
-] as const)("keeps bootstrap launch failures separate from project failures: %s", (scenario) =>
+  "queue-list-failure",
+] as const)("settles startup readiness for %s", (scenario) =>
   Effect.scoped(
     Effect.gen(function* () {
       const projectId = ProjectId.make("bootstrap-project");
@@ -60,6 +61,7 @@ it.effect.each([
         scenario === "disabled-default" ? "custom" : "codex",
       );
       const events: ServerLifecycleStreamEvent[] = [];
+      const queueResumeAttempted = yield* Deferred.make<void>();
       const recovery = {
         terminalizedRuns: 0,
         stoppedSessions: 0,
@@ -117,7 +119,18 @@ it.effect.each([
         }),
         Layer.mock(Orchestrator.OrchestratorV2)({
           recoverDelegatedTasks: Effect.void,
-          resumeQueuedRuns: Effect.succeed(0),
+          resumeQueuedRuns: Deferred.succeed(queueResumeAttempted, undefined).pipe(
+            Effect.andThen(
+              scenario === "queue-list-failure"
+                ? Effect.fail(
+                    new Orchestrator.OrchestratorDispatchError({
+                      commandId: CommandId.make("command:system:resume-queued-runs"),
+                      commandType: "message.dispatch",
+                    }),
+                  )
+                : Effect.succeed(0),
+            ),
+          ),
         }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({ shutdown: Effect.void }),
         Layer.mock(AgentAwarenessRelay.AgentAwarenessRelay)({ start: () => Effect.void }),
@@ -221,6 +234,7 @@ it.effect.each([
         const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
         yield* startup.markHttpListening;
         const ready = yield* Effect.exit(startup.awaitCommandReady);
+        assert.isTrue(yield* Deferred.isDone(queueResumeAttempted));
         assert.equal(Exit.isSuccess(ready), scenario !== "project-failure");
         const welcome = events.find((event) => event.type === "welcome");
         if (scenario === "project-failure") {

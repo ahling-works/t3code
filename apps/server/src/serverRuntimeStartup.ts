@@ -562,7 +562,13 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
       ),
       resumeQueuedRuns: runStartupPhase(
         "orchestration-v2.queued-runs.resume",
-        orchestrator.resumeQueuedRuns,
+        orchestrator.resumeQueuedRuns.pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("Failed to list queued V2 runs after recovery", {
+              errorType: error._tag,
+            }).pipe(Effect.as(0)),
+          ),
+        ),
       ),
       autoBootstrap: (serverConfig.autoBootstrapProjectFromCwd
         ? runStartupPhase(

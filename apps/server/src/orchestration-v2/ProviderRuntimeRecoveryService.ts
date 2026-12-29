@@ -1,4 +1,4 @@
-import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
+import { latestExecutedRun, runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
@@ -181,15 +181,35 @@ function latestStartedRun(
   );
 }
 
+function canReleaseQueueOnStartup(input: {
+  readonly trigger: "startup" | "shutdown";
+  readonly runs: OrchestrationV2ThreadProjection["runs"];
+  readonly pendingRequests: OrchestrationV2ThreadProjection["runtimeRequests"];
+  readonly runsToReconcile: number;
+  readonly recoveredQuestions: number;
+}): boolean {
+  if (input.trigger !== "startup" || input.runsToReconcile > 0 || input.recoveredQuestions > 0) {
+    return false;
+  }
+  const latestStatus = latestExecutedRun(input.runs)?.status;
+  return (
+    latestStatus !== "failed" &&
+    latestStatus !== "interrupted" &&
+    !input.pendingRequests.some(
+      (request) => request.kind === "user_input" && request.responseCapability.type === "message",
+    )
+  );
+}
+
 function queuedRunRecoveryPayload(
   run: OrchestrationV2ThreadProjection["runs"][number],
-  trigger: "startup" | "shutdown",
+  queueMayStart: boolean,
   retryableMessageIds: ReadonlySet<string>,
   retryableRunCount: number,
   index: number,
 ): OrchestrationV2Run {
   const releasesOnStartup =
-    trigger === "startup" &&
+    queueMayStart &&
     run.status === "queued" &&
     run.queueHeld !== true &&
     retryableMessageIds.has(run.userMessageId);
@@ -435,6 +455,13 @@ export const make = Effect.gen(function* () {
           },
         });
       }
+      let queueMayStart = canReleaseQueueOnStartup({
+        trigger,
+        runs: projection.runs,
+        pendingRequests,
+        runsToReconcile: runs.length + bufferedMessageIds.size,
+        recoveredQuestions: questions.length,
+      });
       runs = runs.filter((run) => !retryableRunIds.has(run.id));
       const heldRuns = [
         ...retryableRuns,
@@ -447,11 +474,12 @@ export const make = Effect.gen(function* () {
         }
         const recoveryPayload = queuedRunRecoveryPayload(
           run,
-          trigger,
+          queueMayStart,
           retryableMessageIds,
           retryableRuns.length,
           index,
         );
+        queueMayStart = recoveryPayload.queueHeld !== true;
         if (run.queueHeld === true && retryableRuns.length === 0) continue;
         events.push({
           id: yield* allocateEventId(),

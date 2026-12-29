@@ -6419,7 +6419,12 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         yield* recovery.reconcile("startup");
         const maintenance = yield* ProjectionReplay.ProjectionReplay;
         assert.isTrue((yield* maintenance.rebuild).valid);
-        assert.equal(yield* orchestrator.resumeQueuedRuns, 0);
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const resumable = yield* Effect.filter(
+          yield* projections.getRecoveryThreadIds("queued-runs"),
+          (candidate) => projections.canStartQueuedRun(candidate),
+        );
+        assert.equal(yield* orchestrator.resumeQueuedRuns, 0, resumable.join(", "));
         const held = yield* orchestrator.getThreadProjection(threadId);
         assert.deepEqual(
           held.runs.map((run) => run.status),

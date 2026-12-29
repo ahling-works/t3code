@@ -1634,6 +1634,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       code: handoffUnsupported ? "context_handoff_unsupported" : "queued_start_failed",
       class: handoffUnsupported ? "validation_error" : "unknown",
     });
+    yield* Effect.logWarning("Failed to start queued V2 run", {
+      threadId,
+      runId: queuedRun.id,
+      failureCode: failure.code,
+    });
     yield* writeSystemEvents([
       ...(attempt !== undefined && rootNode !== undefined
         ? [
@@ -2594,7 +2599,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         Effect.catch((cause) =>
           Effect.logWarning("Failed to resume queued V2 run after recovery", {
             threadId,
-            cause,
+            errorType: cause._tag,
           }).pipe(Effect.as(false)),
         ),
       );

@@ -668,37 +668,69 @@ it.effect.each([
   }).pipe(Effect.provide(layer));
 });
 
-it.effect("renumbers a released queued run after a retryable run", () => {
+it.effect.each([
+  ["a retryable start", "starting", "user", false],
+  ["an earlier held message", "queued", "user", true],
+  ["an earlier agent message", "queued", "agent", false],
+  ["interrupted worktree setup", "preparing", "user", false],
+  ["failed worktree setup", "failed", "user", false],
+  ["an interrupted turn", "interrupted", "user", false],
+  ["a pending recovered question", "completed", "user", false],
+] as const)("holds later queued work after %s", (scenario, status, creator, held) => {
   const threadId = ThreadId.make("thread_recovery_queue_positions");
-  const retryableRunId = RunId.make("run_recovery_retryable");
+  const priorRunId = RunId.make("run_recovery_prior");
   const queuedRunId = RunId.make("run_recovery_queued");
-  const retryableMessageId = MessageId.make("message_recovery_retryable");
+  const priorMessageId = MessageId.make("message_recovery_prior");
   const queuedMessageId = MessageId.make("message_recovery_queued");
+  const timestamp = "2026-01-01T00:00:00Z";
   let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
     null;
   const projection = {
-    thread: { id: threadId },
-    runtimeRequests: [],
+    thread: { id: threadId, worktreePath: null },
+    runtimeRequests:
+      scenario === "a pending recovered question"
+        ? [
+            {
+              id: RuntimeRequestId.make("request_recovery_pending"),
+              nodeId: NodeId.make("node_recovery_pending"),
+              kind: "user_input",
+              status: "pending",
+              responseCapability: { type: "message" },
+            },
+          ]
+        : [],
     providerSessions: [],
     providerThreads: [],
     providerTurns: [],
     runs: [
       {
-        id: retryableRunId,
-        status: "starting",
-        startedAt: null,
-        activeAttemptId: RunAttemptId.make("attempt_recovery_retryable"),
-        userMessageId: retryableMessageId,
+        id: priorRunId,
+        status,
+        ordinal: 1,
+        startedAt: status === "interrupted" || status === "completed" ? timestamp : null,
+        completedAt:
+          status === "failed" || status === "interrupted" || status === "completed"
+            ? timestamp
+            : null,
+        activeAttemptId: RunAttemptId.make("attempt_recovery_prior"),
+        userMessageId: priorMessageId,
+        queueHeld: held,
         queuePosition: 1,
         providerInstanceId: ProviderInstanceId.make("codex"),
+        ...(status === "preparing" || status === "failed"
+          ? {
+              workspacePreparation: { type: "worktree", baseRef: "main", startFromOrigin: false },
+            }
+          : {}),
       },
       {
         id: queuedRunId,
         status: "queued",
+        ordinal: 2,
         startedAt: null,
         userMessageId: queuedMessageId,
         queueHeld: false,
-        queuePosition: 1,
+        queuePosition: status === "starting" ? 1 : 2,
         providerInstanceId: ProviderInstanceId.make("codex"),
       },
     ],
@@ -706,7 +738,7 @@ it.effect("renumbers a released queued run after a retryable run", () => {
     nodes: [],
     subagents: [],
     messages: [
-      { id: retryableMessageId, createdBy: "user" },
+      { id: priorMessageId, createdBy: creator },
       { id: queuedMessageId, createdBy: "user" },
     ],
     turnItems: [],
@@ -741,13 +773,19 @@ it.effect("renumbers a released queued run after a retryable run", () => {
 
   return Effect.gen(function* () {
     yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
-    const updates = (committedInput?.events ?? [])
-      .filter((event) => event.type === "run.updated")
-      .map(({ runId, payload }) => [runId, payload.queuePosition, payload.queueHeld]);
-    assert.deepEqual(updates, [
-      [retryableRunId, 1, true],
-      [queuedRunId, 2, false],
-    ]);
+    const updates = (committedInput?.events ?? []).filter((event) => event.type === "run.updated");
+    assert.include(updates.find((event) => event.runId === queuedRunId)?.payload, {
+      status: "queued",
+      queuePosition: 2,
+      queueHeld: true,
+    });
+    if (status === "starting") {
+      assert.include(updates.find((event) => event.runId === priorRunId)?.payload, {
+        status: "queued",
+        queuePosition: 1,
+        queueHeld: true,
+      });
+    }
   }).pipe(Effect.provide(layer));
 });
 
