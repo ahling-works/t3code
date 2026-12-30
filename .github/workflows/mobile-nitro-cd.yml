@@ -54,7 +54,7 @@ jobs:
   ios-testflight:
     name: iOS TestFlight
     if: github.repository == 'pingdotgg/t3code' && (github.event_name == 'push' || inputs.platform == 'ios' || inputs.platform == 'all')
-    runs-on: blacksmith-12vcpu-macos-27
+    runs-on: ${{ github.repository == 'pingdotgg/t3code' && 'blacksmith-12vcpu-macos-27' || 'macos-26' }}
     timeout-minutes: 60
     permissions:
       contents: read
@@ -337,7 +337,7 @@ jobs:
   android-apk:
     name: Android Release APK
     if: github.repository == 'pingdotgg/t3code' && (github.event_name == 'push' || inputs.platform == 'android' || inputs.platform == 'all')
-    runs-on: blacksmith-32vcpu-ubuntu-2404
+    runs-on: ${{ github.repository == 'pingdotgg/t3code' && 'blacksmith-32vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 45
     permissions:
       contents: read
