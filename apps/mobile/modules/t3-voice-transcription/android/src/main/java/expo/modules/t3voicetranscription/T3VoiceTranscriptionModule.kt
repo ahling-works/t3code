@@ -29,14 +29,18 @@ class T3VoiceTranscriptionModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("T3VoiceTranscription")
 
+    defineDecodeRecording()
+
     AsyncFunction("checkAvailability").Coroutine<Boolean> {
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
         false
       } else {
         withContext(Dispatchers.IO) {
           val context = requireNotNull(appContext.reactContext)
-          val locale = Resources.getSystem().configuration.locales[0]
-          isGoogleVoiceTranscriptionSupported { MlKitSpeechClient(context, locale, it) }
+          val locale = speechLocale(Resources.getSystem().configuration.locales[0])
+          isGoogleVoiceTranscriptionSupported(locale) { candidate, mode ->
+            MlKitSpeechClient(context, candidate, mode)
+          }
         }
       }
     }
@@ -50,9 +54,11 @@ class T3VoiceTranscriptionModule : Module() {
           )
         }
         val context = requireNotNull(appContext.reactContext)
-        val locale = Resources.getSystem().configuration.locales[0]
-        val mode = prepareGoogleVoiceTranscription { MlKitSpeechClient(context, locale, it) }
-        mapOf("locale" to locale.toLanguageTag(), "mode" to mode)
+        val locale = speechLocale(Resources.getSystem().configuration.locales[0])
+        val (selectedLocale, mode) = prepareGoogleVoiceTranscription(locale) { candidate, mode ->
+          MlKitSpeechClient(context, candidate, mode)
+        }
+        mapOf("locale" to selectedLocale.toLanguageTag(), "mode" to mode)
       }
     }
 
@@ -65,7 +71,10 @@ class T3VoiceTranscriptionModule : Module() {
       ->
       runOperation(id, promise, "transcription-failed") {
         val context = requireNotNull(appContext.reactContext)
-        MlKitSpeechClient(context, Locale.forLanguageTag(language), mode).use { it.transcribe(uri) }
+        val locale = Locale.forLanguageTag(language)
+        withRecordedPcm(context, uri) { pcm ->
+          transcribeWithBasicFallback(context, locale, mode) { it.transcribePcm(pcm) }
+        }
       }
     }
 
@@ -80,8 +89,9 @@ class T3VoiceTranscriptionModule : Module() {
         val recorder = recorders.values.firstOrNull { it.uri == uri }
           ?: error("The voice recording is no longer available.")
         val context = requireNotNull(appContext.reactContext)
-        MlKitSpeechClient(context, Locale.forLanguageTag(language), mode).use {
-          recorder.transcribe(uri, it)
+        val locale = Locale.forLanguageTag(language)
+        recorder.transcribe(uri) { capture ->
+          transcribeWithBasicFallback(context, locale, mode) { it.transcribeLive(capture) }
         }
       }
     }
@@ -104,6 +114,16 @@ class T3VoiceTranscriptionModule : Module() {
     }
   }
 
+  private fun ModuleDefinitionBuilder.defineDecodeRecording() {
+    AsyncFunction("decodeRecording").Coroutine { uri: String ->
+      val context = requireNotNull(appContext.reactContext)
+      withContext(Dispatchers.IO) {
+        require(android.net.Uri.parse(uri).scheme == "file") { "Expected a local recording." }
+        withRecordedPcm(context, uri) { pcm -> pcm.readBytes() }
+      }
+    }
+  }
+
   private fun ModuleDefinitionBuilder.defineLiveRecorder() {
     Class(LiveVoiceRecorder::class) {
       Constructor {
@@ -116,9 +136,7 @@ class T3VoiceTranscriptionModule : Module() {
       AsyncFunction("prepareToRecordAsync") Coroutine { recorder: LiveVoiceRecorder ->
         withContext(Dispatchers.IO) { recorder.prepare() }
       }
-      Function("record") { recorder: LiveVoiceRecorder, options: Map<String, Double> ->
-        recorder.record(options["forDuration"] ?: 300.0)
-      }
+      Function("record") { recorder: LiveVoiceRecorder -> recorder.record() }
       AsyncFunction("stop") Coroutine { recorder: LiveVoiceRecorder -> recorder.stop() }
       Function("getStatus") { recorder: LiveVoiceRecorder -> recorder.status() }
       Function("getAvailableInputs") { recorder: LiveVoiceRecorder -> recorder.inputs() }
