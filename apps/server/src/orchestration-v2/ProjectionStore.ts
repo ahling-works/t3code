@@ -1383,6 +1383,9 @@ export interface ProjectionStoreV2Shape {
   readonly canStartQueuedRun: (
     threadId: ThreadId,
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
+  readonly getUnheldRecoveryRuns: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
   readonly getHeldQueuedRuns: (
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
@@ -10321,6 +10324,22 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
 
+    // Only used after a decode failure. A single unknown run must not hide its readable peers.
+    const getUnheldRecoveryRuns = Effect.fn("ProjectionStore.getUnheldRecoveryRuns")(function* (
+      threadId: ThreadId,
+    ) {
+      const rows = yield* sql<PayloadRow>`
+        SELECT payload_json FROM orchestration_v2_projection_runs
+        WHERE thread_id = ${threadId} AND status = 'queued'
+      `.pipe(Effect.mapError(controlReadError(threadId)));
+      const runs: OrchestrationV2Run[] = [];
+      for (const row of rows) {
+        const run = yield* decodeRunPayload(row.payload_json).pipe(Effect.option);
+        if (Option.isSome(run) && run.value.queueHeld !== true) runs.push(run.value);
+      }
+      return runs;
+    });
+
     const getHeldQueuedRuns: ProjectionStoreV2Shape["getHeldQueuedRuns"] = (threadId) =>
       sql<PayloadRow>`
         SELECT payload_json FROM orchestration_v2_projection_runs
@@ -15560,6 +15579,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getRun: readOnReader(getRun),
       hasRunForDelegatedTask: readOnReader(hasRunForDelegatedTask),
       canStartQueuedRun: readOnReader(canStartQueuedRun),
+      getUnheldRecoveryRuns: readOnReader(getUnheldRecoveryRuns),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
       getPendingNativeRequests: readOnReader(getPendingNativeRequests),
       hasUnpairedRunInterruptRequest: readOnReader(hasUnpairedRunInterruptRequest),

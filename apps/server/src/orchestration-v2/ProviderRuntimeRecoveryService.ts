@@ -339,10 +339,11 @@ export const make = Effect.gen(function* () {
     }) {
       const ordered = queuedRunsInDeliveryOrder(input);
       const { projection } = input;
+      const first = ordered[0];
       if (
         input.trigger === "shutdown" ||
         !input.resumeCrashQueue ||
-        ordered.length === 0 ||
+        first === undefined ||
         input.interruptedRuns.length > 0
       ) {
         return ordered;
@@ -369,18 +370,40 @@ export const make = Effect.gen(function* () {
         return ordered;
       }
 
-      const byId = new Map(input.messages.map((message) => [message.id, message]));
-      const firstBlocked = ordered.findIndex((run) => {
-        const message = byId.get(run.userMessageId);
-        return (
-          run.queueHeld === true ||
-          message?.createdBy !== "user" ||
-          message.scheduledTaskId !== undefined ||
-          message.notification !== undefined ||
-          message.delegatedCompletion !== undefined
-        );
-      });
-      return firstBlocked === -1 ? [] : ordered.slice(firstBlocked);
+      const message = input.messages.find((candidate) => candidate.id === first.userMessageId);
+      if (
+        message?.createdBy !== "user" ||
+        message.scheduledTaskId !== undefined ||
+        message.notification !== undefined ||
+        message.delegatedCompletion !== undefined
+      )
+        return ordered;
+
+      return ordered.slice(1);
+    },
+  );
+
+  // A command read can omit the record recovery could not decode. Persist the same holds
+  // before allowing startup to proceed, even if the thread metadata itself is unreadable.
+  const holdUnreadableQueue = Effect.fn("ProviderRuntimeRecoveryService.holdUnreadableQueue")(
+    function* (threadId: ThreadId) {
+      const runs = yield* projections.getUnheldRecoveryRuns(threadId);
+      if (runs.length === 0) return;
+      const now = yield* DateTime.now;
+      const events: OrchestrationV2DomainEvent[] = [];
+      for (const run of runs) {
+        events.push({
+          id: yield* ids.allocate.event({ threadId }),
+          type: "run.updated",
+          threadId,
+          runId: run.id,
+          providerInstanceId: run.providerInstanceId,
+          occurredAt: now,
+          cleanup: true,
+          payload: { ...run, queueHeld: true },
+        });
+      }
+      yield* eventSink.write({ events });
     },
   );
 
@@ -790,7 +813,7 @@ export const make = Effect.gen(function* () {
           },
         });
       }
-      runs = runs.filter((run) => !keptRuns.some((kept) => kept.id === run.id));
+      // A turn put back on the queue still blocks everything behind it.
       const heldRuns = [
         ...retryableRuns,
         ...(yield* queuedRunsToHold({
@@ -811,6 +834,7 @@ export const make = Effect.gen(function* () {
           ),
         )),
       ];
+      runs = runs.filter((run) => !keptRuns.some((kept) => kept.id === run.id));
       for (const [index, run] of heldRuns.entries()) {
         if (bufferedMessageIds.has(run.userMessageId)) {
           runs.push(run);
@@ -1460,11 +1484,10 @@ export const make = Effect.gen(function* () {
           }).pipe(
             // One undecodable row must not stop the other threads, or the server, from starting.
             // A failing database still does. A thread's events are written after its last read.
-            Effect.catchIf(isUnreadableThread, (cause) =>
+            Effect.catchIf(isUnreadableThread, () =>
               Effect.logWarning("Skipped an unreadable thread during runtime recovery", {
                 threadId,
-                cause,
-              }).pipe(Effect.as(undefined)),
+              }).pipe(Effect.andThen(holdUnreadableQueue(threadId)), Effect.as(undefined)),
             ),
           );
           if (reconciled === undefined) continue;

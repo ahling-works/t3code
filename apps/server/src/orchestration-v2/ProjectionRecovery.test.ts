@@ -263,12 +263,45 @@ it.effect.each(["startup", "shutdown", "failed-shutdown", "crash"] as const)(
     }).pipe(Effect.provide(layerRecoveryTest)),
 );
 
+function priorStatus(scenario: string) {
+  return scenario === "failed" || scenario === "interrupted" || scenario === "running"
+    ? scenario
+    : "completed";
+}
+
+function queuedMessageFields(scenario: string, prior: RunId, head: boolean, buffered: boolean) {
+  return {
+    createdBy: buffered || (head && scenario === "agent") ? "agent" : "user",
+    creationSource: buffered ? "provider" : "web",
+    ...(buffered || (head && scenario === "notification")
+      ? {
+          notification: {
+            source: { kind: "background_task" as const },
+            outcome: "updated" as const,
+            summary: "Background activity updated",
+          },
+        }
+      : {}),
+    ...(head && scenario === "delegated"
+      ? { delegatedCompletion: { parentRunId: prior, generation: 1, taskIds: [] } }
+      : {}),
+    ...(head && scenario === "scheduled-head"
+      ? { scheduledTaskId: ScheduledTaskId.make("scheduled") }
+      : {}),
+  } as const;
+}
+
 it.effect.each([
   "failed",
   "interrupted",
   "question",
   "held-head",
   "scheduled-head",
+  "agent",
+  "notification",
+  "delegated",
+  "buffered",
+  "eligible",
   "running",
   "checkpoint",
   "stop",
@@ -277,12 +310,7 @@ it.effect.each([
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const threadId = yield* createThread(`crash-blocked:${scenario}`);
     const now = yield* DateTime.now;
-    const status =
-      scenario === "checkpoint"
-        ? "waiting"
-        : scenario === "failed" || scenario === "interrupted" || scenario === "running"
-          ? scenario
-          : "completed";
+    const status = scenario === "checkpoint" ? "waiting" : priorStatus(scenario);
     const prior = yield* createRun(threadId, status, {
       completedAt: status === "waiting" || status === "running" ? null : now,
     });
@@ -328,14 +356,17 @@ it.effect.each([
         },
       });
     }
-    for (const ordinal of [2, 3]) {
+    for (const ordinal of [2, 3, 4]) {
+      const buffered = scenario === "buffered" && ordinal === 3;
+      const head = ordinal === 2;
       const messageId = MessageId.make(`${threadId}:message:${ordinal}`);
       const runId = yield* createRun(threadId, "queued", {
         ordinal,
         userMessageId: messageId,
         startedAt: null,
         queuePosition: ordinal - 1,
-        ...(ordinal === 2 && scenario === "held-head" ? { queueHeld: true } : {}),
+        requestedAt: DateTime.add(now, { seconds: ordinal }),
+        ...(head && scenario === "held-head" ? { queueHeld: true } : {}),
       });
       yield* projections.apply({
         id: EventId.make(messageId),
@@ -354,11 +385,7 @@ it.effect.each([
           streaming: false,
           createdAt: now,
           updatedAt: now,
-          createdBy: "user",
-          creationSource: "web",
-          ...(ordinal === 2 && scenario === "scheduled-head"
-            ? { scheduledTaskId: ScheduledTaskId.make("scheduled") }
-            : {}),
+          ...queuedMessageFields(scenario, prior, head, buffered),
         },
       });
     }
@@ -386,15 +413,16 @@ it.effect.each([
       true,
     );
     const projection = yield* projections.getThreadProjection(threadId);
-    const held = scenario !== "checkpoint";
+    const held = scenario !== "checkpoint" && scenario !== "eligible";
     assert.deepEqual(
       projection.runs.slice(1).map((run) => [run.status, run.queueHeld ?? false]),
       [
         ["queued", held],
-        ["queued", held],
+        scenario === "buffered" ? ["cancelled", false] : ["queued", true],
+        ["queued", true],
       ],
     );
-    assert.isFalse(yield* projections.canStartQueuedRun(threadId));
+    assert.equal(yield* projections.canStartQueuedRun(threadId), scenario === "eligible");
   }).pipe(Effect.provide(layerRecoveryTest)),
 );
 
@@ -409,8 +437,11 @@ it.effect.each(["startup", "shutdown"] as const)(
       const unreadable = yield* createThread("a-unreadable");
       const unreadableMessage = yield* createThread("b-unreadable-message");
       const readable = yield* createThread("c-readable");
-      const unreadableRunId = yield* createRun(unreadable, "running");
+      const unreadableRunId = yield* createRun(unreadable, "queued");
+      const sibling = yield* createRun(unreadable, "queued", { ordinal: 2, startedAt: null });
+      yield* createRun(unreadableMessage, "failed", { completedAt: now });
       const queuedRunId = yield* createRun(unreadableMessage, "queued", {
+        ordinal: 2,
         startedAt: null,
         queuePosition: 1,
       });
@@ -457,10 +488,13 @@ it.effect.each(["startup", "shutdown"] as const)(
       const summary = yield* recovery.reconcile(trigger);
 
       assert.equal(summary.terminalizedRuns, 1);
-      assert.deepEqual(yield* projections.getRecoveryThreadIds("runtime"), [
-        unreadable,
-        unreadableMessage,
-      ]);
+      assert.deepEqual(yield* projections.getRecoveryThreadIds("runtime"), [unreadable]);
+      assert.isTrue((yield* projections.getRun(unreadable, sibling))?.queueHeld);
+      const skippedQueue = yield* projections.getThreadRecords(unreadableMessage, ["runs"]);
+      assert.isTrue(
+        skippedQueue.runs.find((run) => run.id === queuedRunId)?.queueHeld,
+        "an unreadable recovery thread must keep its queue held",
+      );
     }).pipe(Effect.provide(layerRecoveryTest)),
 );
 
