@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Runtime from "effect/Runtime";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
@@ -240,32 +241,54 @@ describe("server ownership", () => {
     }).pipe(Effect.provide(layerOwnership)),
   );
 
-  it.effect.each(["process-loss", "shutdown-failure"] as const)(
-    "only an abandoned ownership record allows queue recovery after %s",
-    (scenario) =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const statePath = path.join(yield* fs.makeTempDirectoryScoped(), "server-runtime.json");
-        const state = yield* makeState;
+  it.effect.each([
+    "process-loss",
+    "unarmed-record",
+    "shutdown-failure",
+    "shutdown-and-clear-failure",
+  ] as const)("only an abandoned ownership record allows queue recovery after %s", (scenario) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const statePath = path.join(yield* fs.makeTempDirectoryScoped(), "server-runtime.json");
+      const state = yield* makeState;
+      if (scenario === "process-loss" || scenario === "unarmed-record") {
         if (scenario === "process-loss") {
-          yield* ServerRuntimeState.persistServerRuntimeState({
-            path: statePath,
-            state: { ...state, ownerId: "previous-owner" },
-          });
-        } else {
-          const failure = yield* Effect.scoped(
-            Effect.gen(function* () {
-              const owner = yield* ServerOwnership.acquireServerOwnership(statePath);
-              yield* owner.publish(state);
-              return yield* Effect.fail("queue hold could not be written");
-            }),
-          ).pipe(Effect.flip);
-          assert.equal(failure, "queue hold could not be written");
+          yield* fs.writeFileString(`${statePath}.queue-recovery`, "previous-owner");
         }
-        const restarted = yield* Effect.scoped(ServerOwnership.acquireServerOwnership(statePath));
-        assert.equal(restarted.previousProcessLost, scenario === "process-loss");
-      }).pipe(Effect.provide(layerOwnership)),
+        yield* ServerRuntimeState.persistServerRuntimeState({
+          path: statePath,
+          state: { ...state, ownerId: "previous-owner" },
+        });
+      } else {
+        const refuseClear = {
+          ...fs,
+          remove: (...args: Parameters<typeof fs.remove>) =>
+            args[0] === statePath && scenario === "shutdown-and-clear-failure"
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "remove",
+                  }),
+                )
+              : fs.remove(...args),
+        };
+        const failure = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const owner = yield* ServerOwnership.acquireServerOwnership(statePath);
+            yield* owner.armQueueRecovery;
+            yield* owner.publish(state);
+            yield* owner.disarmQueueRecovery;
+            return yield* Effect.fail("queue hold could not be written");
+          }),
+        ).pipe(Effect.provideService(FileSystem.FileSystem, refuseClear), Effect.flip);
+        assert.equal(failure, "queue hold could not be written");
+        assert.equal(yield* fs.exists(statePath), scenario === "shutdown-and-clear-failure");
+      }
+      const restarted = yield* Effect.scoped(ServerOwnership.acquireServerOwnership(statePath));
+      assert.equal(restarted.previousProcessLost, scenario === "process-loss");
+    }).pipe(Effect.provide(layerOwnership)),
   );
 
   it.effect("refuses beside a live pre-lock server and ignores a stale record", () =>

@@ -482,6 +482,7 @@ export const openStartupBrowser = Effect.gen(function* () {
 
 interface StartupOptions {
   readonly previousProcessLost?: boolean;
+  readonly disarmQueueRecovery?: Effect.Effect<void>;
   readonly activate?: Effect.Effect<void>;
   readonly awaitAuxiliaryParked?: Effect.Effect<void>;
   readonly awaitTailscaleServePublished?: Effect.Effect<boolean>;
@@ -589,6 +590,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
           cause: "Server runtime is shutting down.",
         }),
       );
+      yield* options?.disarmQueueRecovery ?? Effect.void;
       const workerFiber = yield* Ref.getAndSet(effectWorkerFiber, null);
       if (workerFiber !== null) {
         yield* Fiber.interrupt(workerFiber).pipe(Effect.ignore);

@@ -359,6 +359,9 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
   }
   // Recheck under the lock. A launcher can mark an update pending while we wait for its child.
   yield* checkBootService(service);
+  const fs = yield* FileSystem.FileSystem;
+  const queueRecoveryPath = `${statePath}.queue-recovery`;
+  const armedOwner = yield* fs.readFileString(queueRecoveryPath).pipe(Effect.option);
 
   yield* Effect.gen(function* () {
     let lost = lock.replacedDuringAcquire;
@@ -395,8 +398,17 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
   }).pipe(Effect.forkScoped);
 
   return {
-    // Scope release clears the ownership record even if shutdown reconciliation failed.
-    previousProcessLost: Option.exists(previous, (state) => state.ownerId !== undefined),
+    // A failed unlink can leave an orderly shutdown's runtime record behind.
+    previousProcessLost: Option.exists(
+      armedOwner,
+      (armed) => armed !== "" && Option.exists(previous, (state) => state.ownerId === armed),
+    ),
+    armQueueRecovery: fs
+      .writeFileString(queueRecoveryPath, ownerId)
+      .pipe(Effect.withSpan("serverOwnership.armQueueRecovery"), Effect.ignore({ log: true })),
+    disarmQueueRecovery: fs
+      .writeFileString(queueRecoveryPath, "")
+      .pipe(Effect.withSpan("serverOwnership.disarmQueueRecovery"), Effect.ignore({ log: true })),
     publish: (state: PersistedServerRuntimeState) =>
       persistServerRuntimeState({ path: statePath, state: { ...state, ownerId } }),
   };

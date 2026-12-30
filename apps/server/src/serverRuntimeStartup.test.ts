@@ -601,10 +601,12 @@ it.effect.each([false, true])(
           })),
         ),
       );
-      const layer = ServerRuntimeStartup.layerWithOptions({ previousProcessLost }).pipe(
-        Layer.provide(observe),
-        Layer.provide(layerStartupDependencies({ cwd })),
-      );
+      const layer = ServerRuntimeStartup.layerWithOptions({
+        previousProcessLost,
+        disarmQueueRecovery: Effect.sync(() => {
+          phases.push("disarm");
+        }),
+      }).pipe(Layer.provide(observe), Layer.provide(layerStartupDependencies({ cwd })));
       yield* Effect.gen(function* () {
         const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
         yield* startup.markHttpListening;
@@ -614,6 +616,7 @@ it.effect.each([false, true])(
           previousProcessLost ? ["startup:true", "resume"] : ["startup:false"],
         );
       }).pipe(Effect.provide(layer), Effect.provideService(ServerActivation, Effect.never));
+      assert.deepEqual(phases.slice(-2), ["disarm", "shutdown:undefined"]);
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
