@@ -5,6 +5,7 @@ import * as NodeSqlite from "node:sqlite";
 
 import { SERVER_EXIT_CODE_STATE_DIR_OWNED } from "@t3tools/contracts/desktopBootstrap";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -361,7 +362,14 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
   yield* checkBootService(service);
   const fs = yield* FileSystem.FileSystem;
   const queueRecoveryPath = `${statePath}.queue-recovery`;
-  const armedOwner = yield* fs.readFileString(queueRecoveryPath).pipe(Effect.option);
+  const armedOwners = yield* fs.readFileString(queueRecoveryPath).pipe(Effect.option);
+  const recordedOwner = Option.getOrUndefined(previous)?.ownerId;
+  const inheritedOwner =
+    recordedOwner !== undefined &&
+    recordedOwner !== "" &&
+    Option.exists(armedOwners, (owners) => owners.split("\n").includes(recordedOwner))
+      ? recordedOwner
+      : undefined;
 
   yield* Effect.gen(function* () {
     let lost = lock.replacedDuringAcquire;
@@ -399,16 +407,17 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
 
   return {
     // A failed unlink can leave an orderly shutdown's runtime record behind.
-    previousProcessLost: Option.exists(
-      armedOwner,
-      (armed) => armed !== "" && Option.exists(previous, (state) => state.ownerId === armed),
+    previousProcessLost: inheritedOwner !== undefined,
+    // Keep the published owner's evidence until startup publishes its replacement.
+    armQueueRecovery: writeFileStringAtomically({
+      filePath: queueRecoveryPath,
+      contents: [ownerId, inheritedOwner].filter((id) => id !== undefined).join("\n"),
+    }).pipe(Effect.withSpan("serverOwnership.armQueueRecovery"), Effect.ignore({ log: true })),
+    disarmQueueRecovery: fs.writeFileString(queueRecoveryPath, "").pipe(
+      Effect.catch(() => fs.remove(queueRecoveryPath, { force: true })),
+      Effect.withSpan("serverOwnership.disarmQueueRecovery"),
+      Effect.ignore({ log: true }),
     ),
-    armQueueRecovery: fs
-      .writeFileString(queueRecoveryPath, ownerId)
-      .pipe(Effect.withSpan("serverOwnership.armQueueRecovery"), Effect.ignore({ log: true })),
-    disarmQueueRecovery: fs
-      .writeFileString(queueRecoveryPath, "")
-      .pipe(Effect.withSpan("serverOwnership.disarmQueueRecovery"), Effect.ignore({ log: true })),
     publish: (state: PersistedServerRuntimeState) =>
       persistServerRuntimeState({ path: statePath, state: { ...state, ownerId } }),
   };

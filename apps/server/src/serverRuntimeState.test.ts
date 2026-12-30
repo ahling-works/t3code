@@ -6,6 +6,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Runtime from "effect/Runtime";
@@ -288,6 +289,81 @@ describe("server ownership", () => {
       }
       const restarted = yield* Effect.scoped(ServerOwnership.acquireServerOwnership(statePath));
       assert.equal(restarted.previousProcessLost, scenario === "process-loss");
+    }).pipe(Effect.provide(layerOwnership)),
+  );
+
+  it.effect("keeps prior crash evidence when a second startup arms before publishing", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const statePath = path.join(yield* fs.makeTempDirectoryScoped(), "server-runtime.json");
+      const state = yield* makeState;
+      yield* ServerRuntimeState.persistServerRuntimeState({
+        path: statePath,
+        state: { ...state, ownerId: "previous-owner" },
+      });
+      yield* fs.writeFileString(`${statePath}.queue-recovery`, "previous-owner");
+
+      const startWithoutPublishing = Effect.scoped(
+        Effect.gen(function* () {
+          const owner = yield* ServerOwnership.acquireServerOwnership(statePath);
+          assert.isTrue(owner.previousProcessLost);
+          yield* owner.armQueueRecovery;
+        }),
+      );
+      yield* startWithoutPublishing;
+      yield* startWithoutPublishing;
+
+      const published = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const owner = yield* ServerOwnership.acquireServerOwnership(statePath);
+          yield* owner.armQueueRecovery;
+          yield* owner.publish(state);
+          return yield* ServerRuntimeState.readPersistedServerRuntimeState(statePath).pipe(
+            Effect.map(Option.getOrThrow),
+          );
+        }),
+      );
+      // Restore the record that a crash would have left without releasing the ownership scope.
+      yield* ServerRuntimeState.persistServerRuntimeState({ path: statePath, state: published });
+      yield* startWithoutPublishing;
+    }).pipe(Effect.provide(layerOwnership)),
+  );
+
+  it.effect("removes the marker when shutdown cannot truncate it or clear the runtime record", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const statePath = path.join(yield* fs.makeTempDirectoryScoped(), "server-runtime.json");
+      const marker = `${statePath}.queue-recovery`;
+      const disallowed = (method: string) =>
+        Effect.fail(
+          PlatformError.systemError({
+            _tag: "PermissionDenied",
+            module: "FileSystem",
+            method,
+          }),
+        );
+      const withFailures = FileSystem.FileSystem.of({
+        ...fs,
+        remove: (...args) => (args[0] === statePath ? disallowed("remove") : fs.remove(...args)),
+        writeFileString: (...args) =>
+          args[0] === marker && args[1] === ""
+            ? disallowed("writeFileString")
+            : fs.writeFileString(...args),
+      });
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const owner = yield* ServerOwnership.acquireServerOwnership(statePath);
+          yield* owner.armQueueRecovery;
+          yield* owner.publish(yield* makeState);
+          yield* owner.disarmQueueRecovery;
+        }),
+      ).pipe(Effect.provideService(FileSystem.FileSystem, withFailures));
+      assert.isTrue(yield* fs.exists(statePath));
+      const restarted = yield* Effect.scoped(ServerOwnership.acquireServerOwnership(statePath));
+      assert.isFalse(restarted.previousProcessLost);
+      assert.isFalse(yield* fs.exists(marker));
     }).pipe(Effect.provide(layerOwnership)),
   );
 
