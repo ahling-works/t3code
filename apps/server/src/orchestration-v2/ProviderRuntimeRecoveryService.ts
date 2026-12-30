@@ -108,6 +108,7 @@ export class ProviderRuntimeRecoveryService extends Context.Service<
   {
     readonly reconcile: (
       trigger: "startup" | "shutdown",
+      resumeCrashQueue?: boolean,
     ) => Effect.Effect<ProviderRuntimeReconciliationSummary, ProviderRuntimeRecoveryError>;
     readonly prepareForShutdown: Effect.Effect<void, ProviderRuntimeRecoveryError>;
     readonly recover: Effect.Effect<ProviderRuntimeRecoverySummary, ProviderRuntimeRecoveryError>;
@@ -327,12 +328,69 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  const queuedRunsToHold = Effect.fn("ProviderRuntimeRecoveryService.queuedRunsToHold")(
+    function* (input: {
+      readonly projection: ProjectionStore.ProjectionRuntimeRecoveryState;
+      readonly runs: ReadonlyArray<OrchestrationV2Run>;
+      readonly messages: OrchestrationV2ThreadProjection["messages"];
+      readonly interruptedRuns: ReadonlyArray<OrchestrationV2Run>;
+      readonly trigger: "startup" | "shutdown";
+      readonly resumeCrashQueue: boolean;
+    }) {
+      const ordered = queuedRunsInDeliveryOrder(input);
+      const { projection } = input;
+      if (
+        input.trigger === "shutdown" ||
+        !input.resumeCrashQueue ||
+        ordered.length === 0 ||
+        input.interruptedRuns.length > 0
+      ) {
+        return ordered;
+      }
+      if (
+        projection.runtimeRequests.some(
+          (request) => request.status === "pending" && request.kind === "user_input",
+        ) ||
+        input.messages.some(isBufferedProviderNotification)
+      )
+        return ordered;
+
+      const {
+        runs: [latest],
+      } = yield* projections.getThreadRecords(projection.thread.id, ["runs"], {
+        runStatuses: [],
+        includeLatestExecutedRun: true,
+      });
+      if (latest?.status === "failed" || latest?.status === "interrupted") return ordered;
+      if (
+        latest !== undefined &&
+        (yield* restartStopRequested(projections.getThreadRecords, projection.thread, latest))
+      ) {
+        return ordered;
+      }
+
+      const byId = new Map(input.messages.map((message) => [message.id, message]));
+      const firstBlocked = ordered.findIndex((run) => {
+        const message = byId.get(run.userMessageId);
+        return (
+          run.queueHeld === true ||
+          message?.createdBy !== "user" ||
+          message.scheduledTaskId !== undefined ||
+          message.notification !== undefined ||
+          message.delegatedCompletion !== undefined
+        );
+      });
+      return firstBlocked === -1 ? [] : ordered.slice(firstBlocked);
+    },
+  );
+
   const reconcileProjection = Effect.fn("ProviderRuntimeRecoveryService.reconcileProjection")(
     function* (
       stored: ProjectionStore.ProjectionRuntimeRecoveryState,
       trigger: "startup" | "shutdown",
       continueAfterRestart: boolean,
-      stoppedThisPass: ReadonlyMap<string, RecoverySession> = new Map(),
+      stoppedThisPass: ReadonlyMap<string, RecoverySession>,
+      resumeCrashQueue: boolean,
     ) {
       const now = yield* DateTime.now;
       const projection = yield* rewindUnacceptedRuns(stored);
@@ -735,7 +793,23 @@ export const make = Effect.gen(function* () {
       runs = runs.filter((run) => !keptRuns.some((kept) => kept.id === run.id));
       const heldRuns = [
         ...retryableRuns,
-        ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
+        ...(yield* queuedRunsToHold({
+          projection,
+          runs: queuedRuns,
+          messages: queuedMessages,
+          interruptedRuns: runs,
+          trigger,
+          resumeCrashQueue,
+        }).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderRuntimeRecoveryError({
+                operation: "read-projections",
+                threadId: projection.thread.id,
+                cause,
+              }),
+          ),
+        )),
       ];
       for (const [index, run] of heldRuns.entries()) {
         if (bufferedMessageIds.has(run.userMessageId)) {
@@ -1314,6 +1388,7 @@ export const make = Effect.gen(function* () {
 
   const reconcile = Effect.fn("ProviderRuntimeRecoveryService.reconcile")(function* (
     trigger: "startup" | "shutdown",
+    resumeCrashQueue = false,
   ) {
     if (trigger === "startup" && Option.isSome(launches)) {
       // Check the current allowance before resending a parked child on this instance.
@@ -1379,6 +1454,7 @@ export const make = Effect.gen(function* () {
               trigger,
               enabled,
               stoppedThisPass,
+              resumeCrashQueue,
             );
             return { projection, result };
           }).pipe(

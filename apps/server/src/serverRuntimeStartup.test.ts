@@ -51,6 +51,8 @@ import * as Keybindings from "./keybindings.ts";
 import * as McpSessionRegistryTestkit from "./mcp/McpSessionRegistry.testkit.ts";
 import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
 import * as EffectOutbox from "./orchestration-v2/EffectOutbox.ts";
+import * as ProviderRuntimeRecovery from "./orchestration-v2/ProviderRuntimeRecoveryService.ts";
+import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegistry.ts";
@@ -561,6 +563,58 @@ it.effect.each([
       Effect.provideService(ServerActivation, Effect.never),
     );
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([false, true])(
+  "starts the queue only after crash reconciliation (crash: %s)",
+  (previousProcessLost) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* fs.makeTempDirectoryScoped();
+      const phases: string[] = [];
+      const observe = Layer.merge(
+        Layer.effect(
+          ProviderRuntimeRecovery.ProviderRuntimeRecoveryService,
+          Effect.map(ProviderRuntimeRecovery.ProviderRuntimeRecoveryService, (service) => ({
+            ...service,
+            reconcile: (trigger, resume) =>
+              service.reconcile(trigger, resume).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    phases.push(`${trigger}:${resume}`);
+                  }),
+                ),
+              ),
+          })),
+        ),
+        Layer.effect(
+          Orchestrator.OrchestratorV2,
+          Effect.map(Orchestrator.OrchestratorV2, (service) => ({
+            ...service,
+            resumeQueuedRuns: service.resumeQueuedRuns.pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  phases.push("resume");
+                }),
+              ),
+            ),
+          })),
+        ),
+      );
+      const layer = ServerRuntimeStartup.layerWithOptions({ previousProcessLost }).pipe(
+        Layer.provide(observe),
+        Layer.provide(layerStartupDependencies({ cwd })),
+      );
+      yield* Effect.gen(function* () {
+        const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+        yield* startup.markHttpListening;
+        yield* startup.awaitCommandReady;
+        assert.deepEqual(
+          phases,
+          previousProcessLost ? ["startup:true", "resume"] : ["startup:false"],
+        );
+      }).pipe(Effect.provide(layer), Effect.provideService(ServerActivation, Effect.never));
+    }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("starts the bootstrap thread on a visible model when the default is hidden", () =>

@@ -481,6 +481,7 @@ export const openStartupBrowser = Effect.gen(function* () {
 });
 
 interface StartupOptions {
+  readonly previousProcessLost?: boolean;
   readonly activate?: Effect.Effect<void>;
   readonly awaitAuxiliaryParked?: Effect.Effect<void>;
   readonly awaitTailscaleServePublished?: Effect.Effect<boolean>;
@@ -539,6 +540,23 @@ const runOrderedV2StartupPhases = Effect.fn("serverRuntimeStartup.runOrderedV2St
     return { recovery, bootstrap } as const;
   },
 );
+
+const resumeCrashQueue = (
+  orchestrator: Orchestrator.OrchestratorV2["Service"],
+  previousProcessLost?: boolean,
+) =>
+  previousProcessLost === true
+    ? runStartupPhase(
+        "orchestration-v2.queued-runs.resume",
+        orchestrator.resumeQueuedRuns.pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("Could not read queues after server recovery", {
+              cause: error._tag,
+            }),
+          ),
+        ),
+      )
+    : Effect.void;
 
 const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: StartupOptions) {
   const serverConfig = yield* ServerConfig.ServerConfig;
@@ -655,7 +673,10 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
           ),
         ),
       ),
-      recover: runStartupPhase("orchestration-v2.recovery", providerRuntimeRecovery.recover),
+      recover: runStartupPhase(
+        "orchestration-v2.recovery",
+        providerRuntimeRecovery.reconcile("startup", options?.previousProcessLost),
+      ),
       recoverDelegatedTasks: runStartupPhase(
         "orchestration-v2.delegated-tasks.recover",
         orchestrator.recoverDelegatedTasks,
@@ -665,6 +686,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
         "projects.relocate-scratch",
         managedFolders.relocateScratchProject,
       ).pipe(
+        Effect.andThen(resumeCrashQueue(orchestrator, options?.previousProcessLost)),
         Effect.andThen(
           runStartupPhase(
             "orchestration-v2.effect-worker.start",

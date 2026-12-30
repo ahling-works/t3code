@@ -395,6 +395,8 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
   }).pipe(Effect.forkScoped);
 
   return {
+    // Scope release clears the ownership record even if shutdown reconciliation failed.
+    previousProcessLost: Option.exists(previous, (state) => state.ownerId !== undefined),
     publish: (state: PersistedServerRuntimeState) =>
       persistServerRuntimeState({ path: statePath, state: { ...state, ownerId } }),
   };

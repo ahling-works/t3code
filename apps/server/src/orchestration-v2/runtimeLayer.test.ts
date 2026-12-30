@@ -67,6 +67,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as Logger from "effect/Logger";
+import * as Tracer from "effect/Tracer";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
@@ -4662,6 +4664,200 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         });
       return { send, runFor, end, startedRunIds, releasedAfter, awaitHeld };
     });
+
+  const idleQueueAfterCrash = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const thread = yield* queueTestThread(threadId);
+    yield* thread.send("active", "user", true);
+    yield* thread.send("waiting message", "user", false);
+    const active = yield* thread.runFor("active");
+    const now = yield* DateTime.now;
+    // The process died after committing completion and before handling its event.
+    yield* (yield* ProjectionStore.ProjectionStoreV2).apply({
+      id: EventId.make(`${threadId}:completed`),
+      type: "run.updated",
+      threadId,
+      runId: active.id,
+      occurredAt: now,
+      payload: { ...active, status: "completed", startedAt: now, completedAt: now },
+    });
+    yield* (yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService).reconcile(
+      "startup",
+      true,
+    );
+    return yield* thread.runFor("waiting message");
+  });
+
+  it.effect.each([false, true])(
+    "starts a recovered queue once when two scans overlap (trace fails: %s)",
+    (traceFails) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const threadId = ThreadId.make(`crash-resume-${traceFails}`);
+        const run = yield* idleQueueAfterCrash(threadId);
+        yield* TestClock.adjust("5 seconds");
+        const spans: Array<Tracer.Span> = [];
+        const tracer = Tracer.make({
+          span: (options) => {
+            if (traceFails && options.name === "Orchestrator.traceQueuedRecovery")
+              throw new Error("test tracer failed");
+            const span = new Tracer.NativeSpan(options);
+            spans.push(span);
+            return span;
+          },
+        });
+
+        const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+        const bothAtLock = yield* Deferred.make<void>();
+        const withLock = executor.withLock;
+        let arrivals = 0;
+        const waitForBothScans: typeof withLock = (id, effect) =>
+          Effect.suspend(() => {
+            if (id !== threadId) return withLock(id, effect);
+            const arrived =
+              ++arrivals === 2
+                ? Deferred.succeed(bothAtLock, undefined)
+                : Deferred.await(bothAtLock);
+            return arrived.pipe(Effect.andThen(withLock(id, effect)));
+          });
+        const lockSpy = vi.spyOn(executor, "withLock").mockImplementation(waitForBothScans);
+        const attempts = yield* Effect.gen(function* () {
+          const scans = yield* Effect.all(
+            [orchestrator.resumeQueuedRuns, orchestrator.resumeQueuedRuns],
+            {
+              concurrency: 2,
+            },
+          ).pipe(Effect.withTracer(tracer), Effect.forkChild);
+          assert.isTrue(
+            yield* Effect.raceFirst(
+              Deferred.await(bothAtLock).pipe(Effect.as(true)),
+              Fiber.join(scans).pipe(Effect.as(false)),
+            ),
+          );
+          return yield* Fiber.join(scans);
+        }).pipe(Effect.ensuring(Effect.sync(() => lockSpy.mockRestore())));
+        assert.sameMembers(attempts, [0, 1]);
+        const starts = yield* outbox.listByCommandId(
+          CommandId.make(`command:system:start-queued:${run.id}`),
+        );
+        assert.deepEqual(
+          starts.map((effect) => effect.request),
+          [{ type: "provider-turn.start", runId: run.id }],
+        );
+        if (!traceFails) {
+          const span = spans.find((span) => span.name === "Orchestrator.traceQueuedRecovery");
+          assert.equal(span?.attributes.get("orchestration_v2.run_id"), run.id);
+          assert.equal(span?.attributes.get("orchestration_v2.queue_age_ms"), 5_000);
+          assert.equal(span?.attributes.get("orchestration_v2.queue_dispatch_attempt"), 1);
+        }
+      }).pipe(Effect.provide(Layer.fresh(layerTest))),
+  );
+
+  it.effect.each(["provider-unavailable", "dispatch-failure", "both-fail"] as const)(
+    "preserves a recovered message and reports startup %s",
+    (scenario) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const threadId = ThreadId.make(`crash-dispatch-${scenario}`);
+        const run = yield* idleQueueAfterCrash(threadId);
+        if (scenario === "provider-unavailable") {
+          const instanceId = ProviderInstanceId.make("removed-provider");
+          yield* projections.apply({
+            id: EventId.make(`${threadId}:removed-provider`),
+            type: "run.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: yield* DateTime.now,
+            payload: {
+              ...run,
+              providerInstanceId: instanceId,
+              modelSelection: { ...run.modelSelection, instanceId },
+            },
+          });
+        }
+        const logs: unknown[] = [];
+        const write = eventSink.writeWithEffects;
+        const writeSpy = vi.spyOn(eventSink, "writeWithEffects").mockImplementation((input) => {
+          const update = input.events.find(
+            (event) => event.type === "run.updated" && event.runId === run.id,
+          );
+          if (update?.type !== "run.updated") return write(input);
+          if (scenario !== "provider-unavailable" && update.payload.status === "starting") {
+            return Effect.fail(
+              new EventSink.EventSinkWriteError({ eventCount: 1, cause: "waiting message" }),
+            );
+          }
+          if (scenario === "both-fail" && update.payload.queueHeld === true) {
+            return Effect.fail(
+              new EventSink.EventSinkWriteError({ eventCount: 1, cause: "waiting message" }),
+            );
+          }
+          return write(input);
+        });
+        const logger = Logger.make(({ message }) => {
+          logs.push(message);
+        });
+        assert.equal(
+          yield* orchestrator.resumeQueuedRuns.pipe(
+            Effect.withLogger(logger),
+            Effect.ensuring(Effect.sync(() => writeSpy.mockRestore())),
+          ),
+          0,
+        );
+        const projection = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(
+          projection.messages.find((message) => message.id === run.userMessageId)?.text,
+          "waiting message",
+        );
+        assert.deepInclude(logs, [
+          "Could not start queued run after server recovery",
+          {
+            threadId,
+            runId: run.id,
+            queueAgeMs: 0,
+            attempt: 1,
+            cause: [
+              scenario === "provider-unavailable"
+                ? "ProviderAdapterRegistryLookupError"
+                : "EventSinkWriteError",
+            ],
+          },
+        ]);
+        assert.notInclude(JSON.stringify(logs), "waiting message");
+        const recovered = projection.runs.find((candidate) => candidate.id === run.id);
+        if (scenario === "both-fail") {
+          assert.equal(recovered?.status, "failed");
+          assert.isTrue(
+            projection.turnItems.some(
+              (item) =>
+                item.type === "error" &&
+                item.runId === run.id &&
+                item.failure.code === "queued_start_failed" &&
+                item.failure.message.includes("pause it for review"),
+            ),
+          );
+        } else {
+          assert.include(recovered, { status: "queued", queueHeld: true });
+        }
+        if (scenario === "provider-unavailable") {
+          yield* orchestrator.dispatch({
+            type: "queued-run.edit",
+            commandId: CommandId.make(`${threadId}:edit`),
+            threadId,
+            runId: run.id,
+            text: "Revised waiting message",
+            attachments: [],
+          });
+          const edited = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(
+            edited.messages.find((message) => message.id === run.userMessageId)?.text,
+            "Revised waiting message",
+          );
+        }
+      }).pipe(Effect.provide(Layer.fresh(layerTest))),
+  );
 
   it.effect("keeps held agent messages while the thread's worktree setup is unresolved", () =>
     Effect.gen(function* () {
