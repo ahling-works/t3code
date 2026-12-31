@@ -179,7 +179,7 @@ describe("document preview contents", () => {
   it("decodes rich text formatting and Unicode without showing hidden destinations", () => {
     const result = openRtf(
       bytes(
-        String.raw`{\rtf1\ansi{\fonttbl{\f0 Hidden font;}}Hello \b bold\b0\par Unicode: \u945?{\*\unknown hidden\_\emspace\zwj}{\bkmkstart AAAC}{\bkmkend AAAC}{\field{\*\fldinst HYPERLINK "https://example.com"}{\fldrslt visible}}}`,
+        String.raw`{\rtf1\ansi{\fonttbl{\f0 Hidden font;}}Hello \b bold\b0\par Unicode: \u945?{\*\unknown hidden\_\emspace\zwj}{\comment begin body}{\bkmkstart AAAC}{\bkmkend AAAC}{\field{\*\fldinst HYPERLINK "https://example.com"}{\fldrslt visible}}}`,
       ),
     );
     expect(result.type).toBe("document");
@@ -643,6 +643,18 @@ describe("document preview contents", () => {
                     "application/json": "a".repeat(256_001),
                   },
                 },
+                {
+                  data: {
+                    "text/plain": "<IPython.display.GeoJSON object>",
+                    "application/geo+json": { type: "Point", coordinates: [90.4, 23.8] },
+                  },
+                },
+                {
+                  data: {
+                    "text/plain": "<IPython.display.GeoJSON object>",
+                    "application/geo+json": "a".repeat(256_001),
+                  },
+                },
                 { output_type: "display_data", data: { "application/json": ["a", "b"] } },
                 { data: { "text/plain": "", "text/markdown": "**ready**" } },
                 {
@@ -717,6 +729,8 @@ describe("document preview contents", () => {
             { kind: "text", text: "$$\\frac{a}{b}$$" },
             { kind: "text", text: '{"rows":["a","b"]}' },
             { kind: "text", text: "<IPython.core.display.JSON object>" },
+            { kind: "text", text: '{"type":"Point","coordinates":[90.4,23.8]}' },
+            { kind: "text", text: "<IPython.display.GeoJSON object>" },
             { kind: "text", text: '["a","b"]' },
             { kind: "text", text: "**ready**" },
             { kind: "text", text: "ANSI fallback" },
@@ -1161,15 +1175,16 @@ describe("document preview contents", () => {
   });
 
   it("leaves ODT words without underline or strikethrough when their span turns them off", async () => {
+    // T1 is how Writer turns the lines off; T2 is how Word does, by type alone.
     const archive = new JSZip().file(
       "content.xml",
-      '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"><office:automatic-styles><style:style style:name="P1" style:family="paragraph" style:parent-style-name="Standard"><style:text-properties style:text-line-through-style="solid" style:text-line-through-type="single" style:text-underline-style="solid" style:text-underline-width="auto" style:text-underline-color="font-color"/></style:style><style:style style:name="T1" style:family="text"><style:text-properties style:text-line-through-style="none" style:text-line-through-type="none" style:text-underline-style="none"/></style:style></office:automatic-styles><office:body><office:text><text:p text:style-name="P1">Underlined <text:span text:style-name="T1">plain</text:span> end</text:p><text:p text:style-name="P1">Outer <text:span><text:span text:style-name="T1">nested</text:span></text:span></text:p><text:p text:style-name="P1">word<text:note text:id="ftn1" text:note-class="footnote"><text:note-citation>1</text:note-citation><text:note-body><text:p>note</text:p></text:note-body></text:note></text:p></office:text></office:body></office:document-content>',
+      '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"><office:automatic-styles><style:style style:name="P1" style:family="paragraph" style:parent-style-name="Standard"><style:text-properties style:text-line-through-style="solid" style:text-line-through-type="single" style:text-underline-style="solid" style:text-underline-width="auto" style:text-underline-color="font-color"/></style:style><style:style style:name="T1" style:family="text"><style:text-properties style:text-line-through-style="none" style:text-line-through-type="none" style:text-underline-style="none"/></style:style><style:style style:name="T2" style:family="text"><style:text-properties style:text-line-through-type="none" style:text-underline-type="none"/></style:style></office:automatic-styles><office:body><office:text><text:p text:style-name="P1">Underlined <text:span text:style-name="T1">plain</text:span> end<text:span text:style-name="T2">Word</text:span></text:p><text:p text:style-name="P1">Outer <text:span><text:span text:style-name="T1">nested</text:span></text:span></text:p><text:p text:style-name="P1">word<text:note text:id="ftn1" text:note-class="footnote"><text:note-citation>1</text:note-citation><text:note-body><text:p>note</text:p></text:note-body></text:note></text:p></office:text></office:body></office:document-content>',
     );
     const result = await openDocument(archive, "odt");
     if (result.type !== "document") throw new Error("Expected document");
     // Text decorations reach every descendant in CSS, so plain spans must sit outside <u> and <s> at any depth.
     expect(result.pages[0]!.html).toBe(
-      "<p><u><s>Underlined </s></u><span>plain</span><u><s> end</s></u></p><p><u><s>Outer </s></u><span><span>nested</span></span></p><p><u><s>word</s></u><u><s><sup>1</sup></s></u></p><hr><p><sup>1</sup>note</p>",
+      "<p><u><s>Underlined </s></u><span>plain</span><u><s> end</s></u><span>Word</span></p><p><u><s>Outer </s></u><span><span>nested</span></span></p><p><u><s>word</s></u><u><s><sup>1</sup></s></u></p><hr><p><sup>1</sup>note</p>",
     );
   });
 
@@ -1876,11 +1891,11 @@ describe("document preview contents", () => {
     expect((await book.page(1)).title).toBe("Leaf Plants");
   });
 
-  it("keeps the SVG attributes Inkscape, Cairo, Observable Plot, Graphviz and Visio text needs in EPUB pages", async () => {
+  it("keeps the SVG attributes Inkscape, Cairo, Observable Plot, Graphviz, Visio and Qt drawings need in EPUB pages", async () => {
     // Inkscape marks each text element, not the drawing, with xml:space="preserve".
     // Cairo puts each letter above its symbol's origin, so only overflow="visible" shows it.
     // Plot outlines its labels, and without paint-order="stroke" the outline covers the letters.
-    // Graphviz raises <SUP> only with baseline-shift; Visio's vertical text needs writing-mode.
+    // Graphviz <SUP> needs baseline-shift, Visio vertical text writing-mode, Qt thin lines vector-effect.
     const archive = new JSZip()
       .file(
         "META-INF/container.xml",
@@ -1892,7 +1907,7 @@ describe("document preview contents", () => {
       )
       .file(
         "a.xhtml",
-        `<html xmlns="http://www.w3.org/1999/xhtml"><body><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 20"><text xml:space="preserve" x="0" y="15"><tspan x="0" y="15">Total:    42</tspan></text><symbol overflow="visible" id="glyph0-1"><path d="M 1 -6 L 7 0 Z"/></symbol><g stroke="white" paint-order="stroke" font-variant="tabular-nums"><text>Tokyo</text></g><text baseline-shift="super">6</text><text writing-mode="tb-rl">DataStore</text></svg></body></html>`,
+        `<html xmlns="http://www.w3.org/1999/xhtml"><body><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 20"><text xml:space="preserve" x="0" y="15"><tspan x="0" y="15">Total:    42</tspan></text><symbol overflow="visible" id="glyph0-1"><path d="M 1 -6 L 7 0 Z"/></symbol><g stroke="white" paint-order="stroke" font-variant="tabular-nums"><text>Tokyo</text></g><text baseline-shift="super">6</text><text writing-mode="tb-rl">DataStore</text><path vector-effect="non-scaling-stroke" d="M0,0 L10,10"/></svg></body></html>`,
       );
     const book = await openEpub(archive);
     const { html } = await book.page(0);
@@ -1904,6 +1919,7 @@ describe("document preview contents", () => {
     expect(html).toMatch(/<g [^>]*font-variant="tabular-nums"/);
     expect(html).toContain('<text baseline-shift="super">6</text>');
     expect(html).toContain('<text writing-mode="tb-rl">DataStore</text>');
+    expect(html).toMatch(/<path [^>]*vector-effect="non-scaling-stroke"/);
   });
 
   it("names an EPUB chapter from the alt text of an image heading", async () => {
