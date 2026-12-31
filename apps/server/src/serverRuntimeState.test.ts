@@ -312,7 +312,11 @@ describe("server ownership", () => {
         }),
       );
       yield* startWithoutPublishing;
+      const markerAfterRetry = yield* fs.readFileString(`${statePath}.queue-recovery`);
+      assert.include(markerAfterRetry, "previous-owner");
       yield* startWithoutPublishing;
+      const markerAfterSecondRetry = yield* fs.readFileString(`${statePath}.queue-recovery`);
+      assert.include(markerAfterSecondRetry, "previous-owner");
 
       const published = yield* Effect.scoped(
         Effect.gen(function* () {

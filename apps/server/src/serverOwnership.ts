@@ -363,11 +363,13 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
   const fs = yield* FileSystem.FileSystem;
   const queueRecoveryPath = `${statePath}.queue-recovery`;
   const armedOwners = yield* fs.readFileString(queueRecoveryPath).pipe(Effect.option);
+  const priorArmedOwners: string[] = Option.match(armedOwners, {
+    onNone: () => [],
+    onSome: (owners) => owners.split("\n").filter((owner) => owner !== ""),
+  });
   const recordedOwner = Option.getOrUndefined(previous)?.ownerId;
   const inheritedOwner =
-    recordedOwner !== undefined &&
-    recordedOwner !== "" &&
-    Option.exists(armedOwners, (owners) => owners.split("\n").includes(recordedOwner))
+    recordedOwner !== undefined && recordedOwner !== "" && priorArmedOwners.includes(recordedOwner)
       ? recordedOwner
       : undefined;
 
@@ -408,10 +410,10 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
   return {
     // A failed unlink can leave an orderly shutdown's runtime record behind.
     previousProcessLost: inheritedOwner !== undefined,
-    // Keep the published owner's evidence until startup publishes its replacement.
+    // Keep every prior owner's evidence until startup publishes its replacement.
     armQueueRecovery: writeFileStringAtomically({
       filePath: queueRecoveryPath,
-      contents: [ownerId, inheritedOwner].filter((id) => id !== undefined).join("\n"),
+      contents: [...new Set([ownerId, ...priorArmedOwners])].join("\n"),
     }).pipe(Effect.withSpan("serverOwnership.armQueueRecovery"), Effect.ignore({ log: true })),
     disarmQueueRecovery: fs.writeFileString(queueRecoveryPath, "").pipe(
       Effect.catch(() => fs.remove(queueRecoveryPath, { force: true })),
