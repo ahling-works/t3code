@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import {
+  CheckpointScopeId,
   CommandId,
   ContextTransferId,
   EventId,
@@ -12,6 +13,7 @@ import {
   RunAttemptId,
   RunId,
   RuntimeRequestId,
+  ScheduledTaskId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
@@ -154,65 +156,89 @@ const createRun = Effect.fn(function* (
   return runId;
 });
 
-it.effect.each(["startup", "shutdown"] as const)(
-  "%s cancels queued buffered wakes and holds durable messages",
+const createWakeFixture = Effect.fnUntraced(function* (
+  trigger: string,
+  kind: "buffered" | "user" | "notification" | "delegated",
+) {
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const now = yield* DateTime.now;
+  const threadId = yield* createThread(`wake:${trigger}:${kind}`);
+  const buffered = kind === "buffered";
+  const messageId = MessageId.make(`message:${threadId}`);
+  const runId = yield* createRun(threadId, "queued", {
+    userMessageId: messageId,
+    startedAt: null,
+    queuePosition: 1,
+  });
+  yield* createRun(threadId, "completed", { ordinal: 2 });
+  yield* projections.apply({
+    id: EventId.make(`message:${threadId}`),
+    type: "message.updated",
+    threadId,
+    runId,
+    occurredAt: now,
+    payload: {
+      id: messageId,
+      threadId,
+      runId,
+      nodeId: null,
+      role: "user",
+      text: "Queued work",
+      attachments: [],
+      streaming: false,
+      createdAt: now,
+      updatedAt: now,
+      createdBy: kind === "user" ? "user" : "agent",
+      creationSource: buffered ? "provider" : "server",
+      ...(kind === "user" || kind === "delegated"
+        ? {}
+        : {
+            notification: {
+              source: { kind: "background_task" as const },
+              outcome: "updated" as const,
+              summary: "Background activity updated",
+            },
+          }),
+      ...(kind === "delegated"
+        ? { delegatedCompletion: { parentRunId: runId, generation: 1, taskIds: [] } }
+        : {}),
+    },
+  });
+  return threadId;
+});
+
+it.effect.each(["startup", "shutdown", "failed-shutdown", "crash"] as const)(
+  "%s drops buffered wakes and preserves durable queued messages",
   (trigger) =>
     Effect.gen(function* () {
       const projections = yield* ProjectionStore.ProjectionStoreV2;
       const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
-      const now = yield* DateTime.now;
-      const bufferedThreads = [] as ThreadId[];
-      const durableThreads = [] as ThreadId[];
-      for (const kind of ["buffered", "user", "notification", "delegated"] as const) {
-        const threadId = yield* createThread(`wake:${trigger}:${kind}`);
-        const buffered = kind === "buffered";
-        (buffered ? bufferedThreads : durableThreads).push(threadId);
-        const messageId = MessageId.make(`message:${threadId}`);
-        const runId = yield* createRun(threadId, "queued", {
-          userMessageId: messageId,
-          startedAt: null,
-          queuePosition: 1,
-        });
-        yield* createRun(threadId, "completed", { ordinal: 2 });
-        yield* projections.apply({
-          id: EventId.make(`message:${threadId}`),
-          type: "message.updated",
-          threadId,
-          runId,
-          occurredAt: now,
-          payload: {
-            id: messageId,
-            threadId,
-            runId,
-            nodeId: null,
-            role: "user",
-            text: "Queued work",
-            attachments: [],
-            streaming: false,
-            createdAt: now,
-            updatedAt: now,
-            createdBy: kind === "user" ? "user" : "agent",
-            creationSource: buffered ? "provider" : "server",
-            ...(kind === "user" || kind === "delegated"
-              ? {}
-              : {
-                  notification: {
-                    source: { kind: "background_task" as const },
-                    outcome: "updated" as const,
-                    summary: "Background activity updated",
-                  },
-                }),
-            ...(kind === "delegated"
-              ? { delegatedCompletion: { parentRunId: runId, generation: 1, taskIds: [] } }
-              : {}),
-          },
-        });
-      }
+      const bufferedThreads = [yield* createWakeFixture(trigger, "buffered")];
+      const durableThreads = yield* Effect.forEach(
+        ["user", "notification", "delegated"] as const,
+        (kind) => createWakeFixture(trigger, kind),
+      );
       assert.deepEqual(
         new Set(yield* projections.getRecoveryThreadIds("runtime")),
         new Set([...bufferedThreads, ...durableThreads]),
       );
-      const summary = yield* recovery.reconcile(trigger);
+      if (trigger === "failed-shutdown") {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TRIGGER reject_queue_hold
+          BEFORE UPDATE ON orchestration_v2_projection_runs
+          WHEN json_extract(NEW.payload_json, '$.queueHeld') IS 1
+          BEGIN SELECT RAISE(ABORT, 'test could not persist a queue hold'); END`;
+        const failure = yield* recovery.reconcile("shutdown").pipe(Effect.flip);
+        assert.equal(failure.operation, "reconcile");
+        yield* sql`DROP TRIGGER reject_queue_hold`;
+        for (const threadId of durableThreads) {
+          assert.isTrue(yield* projections.canStartQueuedRun(threadId));
+        }
+      }
+      const summary = yield* recovery.reconcile(
+        trigger === "shutdown" ? "shutdown" : "startup",
+        trigger === "crash",
+      );
       assert.equal(summary.terminalizedRuns, 1);
       for (const threadId of bufferedThreads) {
         const projection = yield* projections.getThreadProjection(threadId);
@@ -223,11 +249,182 @@ it.effect.each(["startup", "shutdown"] as const)(
       }
       for (const threadId of durableThreads) {
         const projection = yield* projections.getThreadProjection(threadId);
-        assert.equal(projection.runs[0]?.status, "queued");
-        assert.isTrue(projection.runs[0]?.queueHeld);
+        const run = projection.runs[0];
+        const message = projection.messages.find(
+          (candidate) => candidate.id === run?.userMessageId,
+        );
+        assert.equal(run?.status, "queued");
+        assert.equal(message?.text, "Queued work");
+        assert.equal(run?.queueHeld ?? false, trigger !== "crash" || message?.createdBy !== "user");
       }
-      assert.deepEqual(yield* projections.getRecoveryThreadIds("runtime"), []);
+      assert.deepEqual(
+        yield* projections.getRecoveryThreadIds("runtime"),
+        trigger === "crash" ? durableThreads.slice(0, 1) : [],
+      );
     }).pipe(Effect.provide(layerRecoveryTest)),
+);
+
+function priorStatus(scenario: string) {
+  return scenario === "failed" || scenario === "interrupted" || scenario === "running"
+    ? scenario
+    : "completed";
+}
+
+function queuedMessageFields(scenario: string, prior: RunId, head: boolean, buffered: boolean) {
+  return {
+    createdBy: buffered || (head && scenario === "agent") ? "agent" : "user",
+    creationSource: buffered ? "provider" : "web",
+    ...(buffered || (head && scenario === "notification")
+      ? {
+          notification: {
+            source: { kind: "background_task" as const },
+            outcome: "updated" as const,
+            summary: "Background activity updated",
+          },
+        }
+      : {}),
+    ...(head && scenario === "delegated"
+      ? { delegatedCompletion: { parentRunId: prior, generation: 1, taskIds: [] } }
+      : {}),
+    ...(head && scenario === "scheduled-head"
+      ? { scheduledTaskId: ScheduledTaskId.make("scheduled") }
+      : {}),
+  } as const;
+}
+
+it.effect.each([
+  "failed",
+  "interrupted",
+  "question",
+  "held-head",
+  "scheduled-head",
+  "agent",
+  "notification",
+  "delegated",
+  "buffered",
+  "eligible",
+  "running",
+  "checkpoint",
+  "stop",
+] as const)("crash recovery respects %s before starting a queued user message", (scenario) =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = yield* createThread(`crash-blocked:${scenario}`);
+    const now = yield* DateTime.now;
+    const status = scenario === "checkpoint" ? "waiting" : priorStatus(scenario);
+    const prior = yield* createRun(threadId, status, {
+      completedAt: status === "waiting" || status === "running" ? null : now,
+    });
+    if (scenario === "checkpoint") {
+      const commandId = CommandId.make(`command:effect:checkpoint.capture:${prior}`);
+      yield* (yield* EffectOutbox.EffectOutboxV2).enqueue([
+        {
+          id: `effect:${commandId}`,
+          commandId,
+          threadId,
+          request: {
+            type: "checkpoint.capture",
+            runId: prior,
+            scopeId: CheckpointScopeId.make("checkpoint"),
+          },
+        },
+      ]);
+    }
+    if (scenario === "stop") {
+      yield* projections.apply({
+        id: EventId.make(`${threadId}:stop`),
+        type: "turn-item.updated",
+        threadId,
+        runId: prior,
+        occurredAt: now,
+        payload: {
+          id: TurnItemId.make(`${threadId}:stop`),
+          type: "run_interrupt_request",
+          threadId,
+          runId: prior,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "completed",
+          title: "Interrupt requested",
+          message: "Stop",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+        },
+      });
+    }
+    for (const ordinal of [2, 3, 4]) {
+      const buffered = scenario === "buffered" && ordinal === 3;
+      const head = ordinal === 2;
+      const messageId = MessageId.make(`${threadId}:message:${ordinal}`);
+      const runId = yield* createRun(threadId, "queued", {
+        ordinal,
+        userMessageId: messageId,
+        startedAt: null,
+        queuePosition: ordinal - 1,
+        requestedAt: DateTime.add(now, { seconds: ordinal }),
+        ...(head && scenario === "held-head" ? { queueHeld: true } : {}),
+      });
+      yield* projections.apply({
+        id: EventId.make(messageId),
+        type: "message.updated",
+        threadId,
+        runId,
+        occurredAt: now,
+        payload: {
+          id: messageId,
+          threadId,
+          runId,
+          nodeId: null,
+          role: "user",
+          text: "Queued work",
+          attachments: [],
+          streaming: false,
+          createdAt: now,
+          updatedAt: now,
+          ...queuedMessageFields(scenario, prior, head, buffered),
+        },
+      });
+    }
+    if (scenario === "question") {
+      yield* projections.apply({
+        id: EventId.make(`${threadId}:question`),
+        type: "runtime-request.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: RuntimeRequestId.make(`${threadId}:question`),
+          nodeId: NodeId.make(`${threadId}:node`),
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "pending",
+          responseCapability: { type: "not_resumable", reason: "Process stopped" },
+          createdAt: now,
+          resolvedAt: null,
+        },
+      });
+    }
+    yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile(
+      "startup",
+      true,
+    );
+    const projection = yield* projections.getThreadProjection(threadId);
+    const held = scenario !== "checkpoint" && scenario !== "eligible";
+    assert.deepEqual(
+      projection.runs.slice(1).map((run) => [run.status, run.queueHeld ?? false]),
+      [
+        ["queued", held],
+        scenario === "buffered" ? ["cancelled", false] : ["queued", true],
+        ["queued", true],
+      ],
+    );
+    assert.equal(yield* projections.canStartQueuedRun(threadId), scenario === "eligible");
+  }).pipe(Effect.provide(layerRecoveryTest)),
 );
 
 it.effect.each(["startup", "shutdown"] as const)(
@@ -241,8 +438,11 @@ it.effect.each(["startup", "shutdown"] as const)(
       const unreadable = yield* createThread("a-unreadable");
       const unreadableMessage = yield* createThread("b-unreadable-message");
       const readable = yield* createThread("c-readable");
-      const unreadableRunId = yield* createRun(unreadable, "running");
+      const unreadableRunId = yield* createRun(unreadable, "queued");
+      const sibling = yield* createRun(unreadable, "queued", { ordinal: 2, startedAt: null });
+      yield* createRun(unreadableMessage, "failed", { completedAt: now });
       const queuedRunId = yield* createRun(unreadableMessage, "queued", {
+        ordinal: 2,
         startedAt: null,
         queuePosition: 1,
       });
@@ -289,10 +489,13 @@ it.effect.each(["startup", "shutdown"] as const)(
       const summary = yield* recovery.reconcile(trigger);
 
       assert.equal(summary.terminalizedRuns, 1);
-      assert.deepEqual(yield* projections.getRecoveryThreadIds("runtime"), [
-        unreadable,
-        unreadableMessage,
-      ]);
+      assert.deepEqual(yield* projections.getRecoveryThreadIds("runtime"), [unreadable]);
+      assert.isTrue((yield* projections.getRun(unreadable, sibling))?.queueHeld);
+      const skippedQueue = yield* projections.getThreadRecords(unreadableMessage, ["runs"]);
+      assert.isTrue(
+        skippedQueue.runs.find((run) => run.id === queuedRunId)?.queueHeld,
+        "an unreadable recovery thread must keep its queue held",
+      );
     }).pipe(Effect.provide(layerRecoveryTest)),
 );
 

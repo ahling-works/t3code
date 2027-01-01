@@ -1498,6 +1498,8 @@ export const layerApplication = Layer.unwrap(
     );
 
     const layerRuntimeServices = ServerRuntimeStartup.layerWithOptions({
+      previousProcessLost: ownership.previousProcessLost,
+      disarmQueueRecovery: ownership.disarmQueueRecovery,
       activate: Deferred.succeed(activation, undefined).pipe(Effect.asVoid),
       abort: (error) => Deferred.die(activation, error).pipe(Effect.asVoid),
       awaitTailscaleServePublished: Deferred.await(tailscaleServePublished),

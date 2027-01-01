@@ -109,6 +109,7 @@ export class ProviderRuntimeRecoveryService extends Context.Service<
   {
     readonly reconcile: (
       trigger: "startup" | "shutdown",
+      resumeCrashQueue?: boolean,
     ) => Effect.Effect<ProviderRuntimeReconciliationSummary, ProviderRuntimeRecoveryError>;
     readonly prepareForShutdown: Effect.Effect<void, ProviderRuntimeRecoveryError>;
     readonly recover: Effect.Effect<ProviderRuntimeRecoverySummary, ProviderRuntimeRecoveryError>;
@@ -328,6 +329,85 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  const queuedRunsToHold = Effect.fn("ProviderRuntimeRecoveryService.queuedRunsToHold")(
+    function* (input: {
+      readonly projection: ProjectionStore.ProjectionRuntimeRecoveryState;
+      readonly runs: ReadonlyArray<OrchestrationV2Run>;
+      readonly messages: OrchestrationV2ThreadProjection["messages"];
+      readonly interruptedRuns: ReadonlyArray<OrchestrationV2Run>;
+      readonly trigger: "startup" | "shutdown";
+      readonly resumeCrashQueue: boolean;
+    }) {
+      const ordered = queuedRunsInDeliveryOrder(input);
+      const { projection } = input;
+      const first = ordered[0];
+      if (
+        input.trigger === "shutdown" ||
+        !input.resumeCrashQueue ||
+        first === undefined ||
+        input.interruptedRuns.length > 0
+      ) {
+        return ordered;
+      }
+      if (
+        projection.runtimeRequests.some(
+          (request) => request.status === "pending" && request.kind === "user_input",
+        ) ||
+        input.messages.some(isBufferedProviderNotification)
+      )
+        return ordered;
+
+      const {
+        runs: [latest],
+      } = yield* projections.getThreadRecords(projection.thread.id, ["runs"], {
+        runStatuses: [],
+        includeLatestExecutedRun: true,
+      });
+      if (latest?.status === "failed" || latest?.status === "interrupted") return ordered;
+      if (
+        latest !== undefined &&
+        (yield* restartStopRequested(projections.getThreadRecords, projection.thread, latest))
+      ) {
+        return ordered;
+      }
+
+      const message = input.messages.find((candidate) => candidate.id === first.userMessageId);
+      if (
+        message?.createdBy !== "user" ||
+        message.scheduledTaskId !== undefined ||
+        message.notification !== undefined ||
+        message.delegatedCompletion !== undefined
+      )
+        return ordered;
+
+      return ordered.slice(1);
+    },
+  );
+
+  // A command read can omit the record recovery could not decode. Persist the same holds
+  // before allowing startup to proceed, even if the thread metadata itself is unreadable.
+  const holdUnreadableQueue = Effect.fn("ProviderRuntimeRecoveryService.holdUnreadableQueue")(
+    function* (threadId: ThreadId) {
+      const runs = yield* projections.getUnheldRecoveryRuns(threadId);
+      if (runs.length === 0) return;
+      const now = yield* DateTime.now;
+      const events: OrchestrationV2DomainEvent[] = [];
+      for (const run of runs) {
+        events.push({
+          id: yield* ids.allocate.event({ threadId }),
+          type: "run.updated",
+          threadId,
+          runId: run.id,
+          providerInstanceId: run.providerInstanceId,
+          occurredAt: now,
+          cleanup: true,
+          payload: { ...run, queueHeld: true },
+        });
+      }
+      yield* eventSink.write({ events });
+    },
+  );
+
   /** Whether this continuation was told of lost work, its own source's or an unfinished chain's. */
   const continuesRestartNote = Effect.fn("ProviderRuntimeRecoveryService.continuesRestartNote")(
     function* (run: OrchestrationV2Run) {
@@ -386,7 +466,8 @@ export const make = Effect.gen(function* () {
       stored: ProjectionStore.ProjectionRuntimeRecoveryState,
       trigger: "startup" | "shutdown",
       continueAfterRestart: boolean,
-      stoppedThisPass: ReadonlyMap<string, RecoverySession> = new Map(),
+      stoppedThisPass: ReadonlyMap<string, RecoverySession>,
+      resumeCrashQueue: boolean,
     ) {
       const now = yield* DateTime.now;
       const projection = yield* rewindUnacceptedRuns(stored);
@@ -787,11 +868,28 @@ export const make = Effect.gen(function* () {
           },
         });
       }
-      runs = runs.filter((run) => !keptRuns.some((kept) => kept.id === run.id));
+      // A turn put back on the queue still blocks everything behind it.
       const heldRuns = [
         ...retryableRuns,
-        ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
+        ...(yield* queuedRunsToHold({
+          projection,
+          runs: queuedRuns,
+          messages: queuedMessages,
+          interruptedRuns: runs,
+          trigger,
+          resumeCrashQueue,
+        }).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderRuntimeRecoveryError({
+                operation: "read-projections",
+                threadId: projection.thread.id,
+                cause,
+              }),
+          ),
+        )),
       ];
+      runs = runs.filter((run) => !keptRuns.some((kept) => kept.id === run.id));
       for (const [index, run] of heldRuns.entries()) {
         if (bufferedMessageIds.has(run.userMessageId)) {
           runs.push(run);
@@ -1397,6 +1495,7 @@ export const make = Effect.gen(function* () {
 
   const reconcile = Effect.fn("ProviderRuntimeRecoveryService.reconcile")(function* (
     trigger: "startup" | "shutdown",
+    resumeCrashQueue = false,
   ) {
     if (trigger === "startup" && Option.isSome(launches)) {
       // Check the current allowance before resending a parked child on this instance.
@@ -1462,16 +1561,16 @@ export const make = Effect.gen(function* () {
               trigger,
               enabled,
               stoppedThisPass,
+              resumeCrashQueue,
             );
             return { projection, result };
           }).pipe(
             // One undecodable row must not stop the other threads, or the server, from starting.
             // A failing database still does. A thread's events are written after its last read.
-            Effect.catchIf(isUnreadableThread, (cause) =>
+            Effect.catchIf(isUnreadableThread, () =>
               Effect.logWarning("Skipped an unreadable thread during runtime recovery", {
                 threadId,
-                cause,
-              }).pipe(Effect.as(undefined)),
+              }).pipe(Effect.andThen(holdUnreadableQueue(threadId)), Effect.as(undefined)),
             ),
           );
           if (reconciled === undefined) continue;

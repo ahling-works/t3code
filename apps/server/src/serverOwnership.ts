@@ -5,12 +5,14 @@ import * as NodeSqlite from "node:sqlite";
 
 import { SERVER_EXIT_CODE_STATE_DIR_OWNED } from "@t3tools/contracts/desktopBootstrap";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as Runtime from "effect/Runtime";
 import * as Schema from "effect/Schema";
 import * as CliError from "effect/cli/CliError";
@@ -359,6 +361,20 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
   }
   // Recheck under the lock. A launcher can mark an update pending while we wait for its child.
   yield* checkBootService(service);
+  const fs = yield* FileSystem.FileSystem;
+  const queueRecoveryPath = `${statePath}.queue-recovery`;
+  const armedOwners = yield* fs.readFileString(queueRecoveryPath).pipe(Effect.option);
+  const priorArmedOwners: string[] = Option.match(armedOwners, {
+    onNone: () => [],
+    onSome: (owners) => owners.split("\n").filter((owner) => owner !== ""),
+  });
+  // A marker alone is crash evidence when startup never published a runtime record.
+  // The runtime reader also returns None for unreadable records, so confirm absence.
+  const previousProcessLost = Option.isSome(previous)
+    ? priorArmedOwners.includes(previous.value.ownerId ?? "")
+    : priorArmedOwners.length > 0 &&
+      !(yield* fs.exists(statePath).pipe(Effect.orElseSucceed(() => true)));
+  const runtimePublished = yield* Ref.make(false);
 
   yield* Effect.gen(function* () {
     let lost = lock.replacedDuringAcquire;
@@ -395,7 +411,25 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
   }).pipe(Effect.forkScoped);
 
   return {
+    previousProcessLost,
+    // Keep every prior owner's evidence until startup publishes its replacement.
+    armQueueRecovery: writeFileStringAtomically({
+      filePath: queueRecoveryPath,
+      contents: [...new Set([ownerId, ...priorArmedOwners])].join("\n"),
+    }).pipe(Effect.withSpan("serverOwnership.armQueueRecovery"), Effect.ignore({ log: true })),
+    disarmQueueRecovery: fs.writeFileString(queueRecoveryPath, "").pipe(
+      Effect.catch(() => fs.remove(queueRecoveryPath, { force: true })),
+      // A failed startup can leave the next owner with the same recovery work.
+      Effect.when(
+        Effect.map(Ref.get(runtimePublished), (published) => published || !previousProcessLost),
+      ),
+      Effect.asVoid,
+      Effect.withSpan("serverOwnership.disarmQueueRecovery"),
+      Effect.ignore({ log: true }),
+    ),
     publish: (state: PersistedServerRuntimeState) =>
-      persistServerRuntimeState({ path: statePath, state: { ...state, ownerId } }),
+      persistServerRuntimeState({ path: statePath, state: { ...state, ownerId } }).pipe(
+        Effect.tap(() => Ref.set(runtimePublished, true)),
+      ),
   };
 });
